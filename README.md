@@ -37,6 +37,28 @@ This tests the Dow Jones index (monthly averages, 1980 to 1989) and dates
 its explosive periods. The main one runs from February 1986 to October
 1987, the month of the crash.
 
+## Examples
+
+The three plots below come from the Dow Jones example and are also in the
+help.
+
+**Testing and dating bubbles** with `exuber()`. Top: the index with its
+explosive periods shaded. Bottom: the test statistic against its 95%
+critical value. A bubble is dated where the statistic is above it.
+
+![Bubble test for the Dow Jones index](doc/images/test.png)
+
+**Dating a single bubble** with `exuber_dates(djclose, _(method = "hls"))`:
+the start, the peak and the recovery.
+
+![Bubble dates for the Dow Jones index](doc/images/dates.png)
+
+**Real-time monitoring** with `exuber_monitor(djclose, _(train = 0.4))`:
+after a training sample, each new month is checked as it arrives. The
+alarm sounds in February 1986.
+
+![Real-time monitoring of the Dow Jones index](doc/images/monitor.png)
+
 ## Build from source
 
 The code is in `src/`, in seven parts. To build `exuber.zip`, open a
@@ -88,15 +110,10 @@ Please open an [issue](../../issues), or send a pull request.
 
 ## Authors and licence
 
-gretl version: Ioakeim Kyrgiafinis and Theodore Panagiotidis
-(makiskirgiafinis@gmail.com).
+R package exuber by Kostas Vasilopoulos, Efthymios Pavlidis, Enrique Martínez-García and Simon Spavound.
 
-The methods, conventions and tabulated constants are those of the R package
-exuber by Kostas Vasilopoulos, Efthymios Pavlidis, Enrique Martínez-García
-and Simon Spavound. If you use the package, please cite their paper:
-Vasilopoulos, K., Pavlidis, E. and Martínez-García, E. (2022). exuber:
-Recursive right-tailed unit root testing with R. *Journal of Statistical
-Software*, 103(10), 1–26. doi:10.18637/jss.v103.i10
+If you use the package, please cite their paper: Vasilopoulos, K., Pavlidis, E. and Martínez-García, E. (2022). exuber: Recursive right-tailed unit root testing with R. *Journal of Statistical Software*, 103(10), 1–26. doi:10.18637/jss.v103.i10
 
-Released under the GNU General Public License, version 3 or later, as is
-the R package. See [LICENSE.md](LICENSE.md).
+gretl version: Ioakeim Kyrgiafinis and Theodore Panagiotidis (makiskirgiafinis@gmail.com).
+
+Released under the GNU General Public License, version 3 or later, as is the R package. See [LICENSE.md](https://github.com/IoakeimKyrgiafinis/Exuber-Gretl/blob/main/LICENSE.md).
