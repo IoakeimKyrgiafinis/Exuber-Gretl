@@ -1,0 +1,465 @@
+# ---------------------------------------------------------------------
+# 11. Simulated series
+# ---------------------------------------------------------------------
+
+function bundle exuber_sim_defaults (string type)
+    # parameters and default values of each process (NA: set from n)
+    bundle d
+    d.seed = NA
+    d.innov = "normal"
+    if type == "psy1" || type == "common" || type == "coexplosive"
+        d = d + _(start = NA, end = NA, c = 1, alpha = 0.6, sigma = 6.79)
+        if type == "psy1"
+            d = d + _(shocks = {}, shift_dates = {}, shift_sizes = {}, coef_noise = {}, coef_a = 1)
+        elif type == "common"
+            d = d + _(series = 5, sigma_e = 0.1)
+        elif type == "coexplosive"
+            d = d + _(lag = 0, phi_x = 1, phi_z = 0, mu_y = 0, sigma_y = 6.79)
+            d = d + _(z_start = NA, z_end = NA)
+        endif
+    elif type == "shocks"
+        d = d + _(sigma = 6.79)
+    elif type == "psy2"
+        d = d + _(start1 = NA, end1 = NA, start2 = NA, end2 = NA, c = 1, alpha = 0.6, sigma = 6.79)
+        d = d + _(shocks = {})
+    elif type == "ps1"
+        d = d + _(start = NA, end = NA, recover = NA, c = 1, c1 = 1, c2 = 1, eta = 0.6)
+        d = d + _(alpha = 0.6, beta = 0.5, sigma = 6.79, shocks = {})
+    elif type == "ps2"
+        d = d + _(start1 = NA, end1 = NA, recover1 = NA, start2 = NA, end2 = NA, recover2 = NA)
+        d = d + _(c = 1, c1 = 1, c2 = 1, eta = 0.6, alpha = 0.6, beta = 0.5, sigma = 6.79)
+        d = d + _(shocks = {})
+    elif type == "blanchard"
+        d = d + _(prob = 0.7, sigma = 0.03, r = 0.05, b0 = 0.1)
+    elif type == "rotermann"
+        d = d + _(prob = 0.7, sigma = 0.05, delta = 0.984, b0 = 0.1)
+    elif type == "evans"
+        d = d + _(alpha = 1, delta = 0.5, tau = 0.05, prob = 0.7, r = 0.05, b0 = NA)
+    elif type == "dividend"
+        d = d + _(mu = NA, sigma = NA, r = 0.05, log = 0, output = "price")
+    elif type == "tree"
+        d = d + _(a = 0.95, eta = 1, mu = -1, rho = 0.7, sigma = 4, y0 = NA)
+    elif type == "mar"
+        d = d + _(phi = 0.7, psi = 0.7, dist = "cauchy", df = 2, burn = 100)
+    elif type == "markov"
+        d = d + _(p11 = 0.98, p22 = 0.90, lambda1 = 0.98, lambda2 = 1.03, sigma = 0.05, b0 = 0, s0 = 1)
+    elif type == "false"
+        d = d + _(start = NA, end = NA, rise = NA, shape = "triangular", amplitude = 1)
+        d = d + _(mu = 0.02, sigma = 0.05, r = 0.05, d0 = 0)
+    else
+        printf "exuber_sim: unknown type '%s'\n", type
+        print "types: psy1, psy2, ps1, ps2, blanchard, rotermann, evans, dividend,"
+        print "       common, coexplosive, tree, mar, markov, false, shocks"
+        funcerr "unknown type of simulated series"
+    endif
+    return d
+end function
+
+function bundle exuber_innov_defaults (string innov)
+    bundle d
+    if innov == "t"
+        d = _(df = 5)
+    elif innov == "skewt"
+        d = _(df = 5, skew = 0)
+    elif innov == "garch"
+        d = _(g_omega = 0.1, g_alpha = 0.1, g_beta = 0.8, g_gamma = 0)
+    elif innov == "break"
+        d = _(break_at = 0.5, ratio = 3)
+    elif innov == "cir"
+        d = _(kappa = 0.03, theta = 0.25, xi = 0.1, v_start = NA)
+    elif innov == "sv"
+        d = _(sv_phi = 0.98, sv_tau = 0.1, sv_start = 0)
+    elif innov == "long"
+        d = _(d = 0.2)
+    elif innov != "normal"
+        funcerr "unknown innov: use normal, t, skewt, garch, break, cir, sv or long"
+    endif
+    return d
+end function
+
+function matrix exuber_innovations (int n, const bundle o)
+    # shocks for psy1; normal, t, skewt, break and long are scaled by sigma
+    if inbundle(o, "shocks")
+        # the user's own
+        if nelem(o.shocks) > 0
+            return vec(o.shocks)
+        endif
+    endif
+    string w = o.innov
+    if w == "normal"
+        return o.sigma * mnormal(n,1)
+    elif w == "t" || w == "skewt"
+        scalar s = sqrt(o.df/(o.df-2))
+        matrix t0 = mrandgen(t, o.df, n, 1) ./ s
+        if w == "t"
+            return o.sigma * t0
+        endif
+        matrix t1 = mrandgen(t, o.df, n, 1) ./ s
+        scalar dl = o.skew / sqrt(1 + o.skew^2)
+        scalar bf = gammafun(o.df/2)*gammafun(0.5)/gammafun(o.df/2+0.5)
+        scalar ea = 2*sqrt(o.df)/((o.df-1)*bf) / s
+        matrix z = dl.*abs(t0) + sqrt(1-dl^2).*t1
+        return o.sigma * (z .- dl*ea) ./ sqrt(1 - dl^2*ea^2)
+    elif w == "garch"
+        matrix e = mnormal(n,1)
+        scalar h = 0
+        scalar z = 0
+        loop i=1..n
+            h = o.g_omega + (o.g_alpha + o.g_gamma*(z < 0))*z^2 + o.g_beta*h
+            z = sqrt(h)*e[i]
+            e[i] = z
+        endloop
+        return e
+    elif w == "break"
+        matrix s = 1 + (o.ratio-1) .* (seq(1,n)' .> floor(o.break_at*n))
+        return o.sigma * s .* mnormal(n,1)
+    elif w == "cir"
+        matrix v = exuber_dflt(o.v_start, o.theta) * ones(n,1)
+        matrix db = mnormal(n,1) ./ sqrt(n)
+        loop i=2..n
+            scalar p = xmax(v[i-1], 0)
+            v[i] = xmax(p + o.kappa*(o.theta-p)/n + o.xi*sqrt(p)*db[i], 0)
+        endloop
+        return sqrt(v) .* mnormal(n,1)
+    elif w == "sv"
+        matrix e = o.sv_tau * mnormal(n,1)
+        e[1] = 0
+        scalar ph = o.sv_phi
+        matrix lv = exuber_arfilter(e, {ph}, {0}) + o.sv_start * ph.^seq(0,n-1)'
+        return exp(lv ./ 2) .* mnormal(n,1)
+    endif
+    # long memory: truncated moving average
+    scalar m = xmax(500, 5*n)
+    matrix psi = ones(m+1,1)
+    loop j=1..m
+        psi[j+1] = psi[j] * (j-1+o.d)/j
+    endloop
+    matrix e = o.sigma * mnormal(n+m,1)
+    matrix u = zeros(n,1)
+    loop k=1..n
+        u[k] = mreverse(e[k:k+m])'psi
+    endloop
+    return u
+end function
+
+function matrix exuber_sim_regimes (int n, const matrix G, scalar drift, scalar rho, scalar gam,
+                                 const matrix e, bool collapse, const matrix wobble[null])
+    # G: start, end, recovery of each bubble. collapse = 0: the series jumps
+    # back to its level before the bubble; 1: it decays until the recovery.
+    # wobble: added to the root rho, one value per date from the second on
+    matrix y = 100 | zeros(n-1,1)
+    loop t=2..n
+        scalar m = drift + y[t-1]
+        loop i=1..rows(G)
+            if t >= G[i,1] && t <= G[i,2]
+                m = (exists(wobble) ? rho + wobble[t-1] : rho) * y[t-1]
+            elif !collapse && t > G[i,2] && t - 1 <= G[i,2]
+                m = y[xmax(floor(G[i,1])-0, 1)]
+            elif collapse && t > G[i,2] && t <= G[i,3]
+                m = gam * y[t-1]
+            endif
+        endloop
+        y[t] = m + e[t-1]
+    endloop
+    return y
+end function
+
+function void exuber_sim_range (string type, const bundle o, string keys, scalar lo, scalar hi,
+                                bool open_lo, bool open_hi)
+    # each option named in keys, if this type has it, must lie in the range
+    strings K = strsplit(keys, " ")
+    loop i=1..nelem(K)
+        string k = K[i]
+        if !inbundle(o, k)
+            continue
+        endif
+        scalar x = o[k]
+        if !ok(x)
+            continue        # set from n
+        endif
+        if x < lo || x > hi || (open_lo && x <= lo) || (open_hi && x >= hi)
+            string a = open_lo ? "above" : "at least"
+            string b = open_hi ? "below" : "at most"
+            printf "exuber_sim(\"%s\"): '%s' must be %s %g", type, k, a, lo
+            if hi < 1e9
+                printf " and %s %g", b, hi
+            endif
+            printf "\n"
+            funcerr "invalid parameter"
+        endif
+    endloop
+end function
+
+function matrix exuber_sim_dates (string type, int n, const bundle o, string *keys)
+    # the dates of the bubbles, with the defaults filled in
+    if type == "psy2"
+        keys = "start1 end1 start2 end2"
+        scalar a = exuber_dflt(o.start1, 0.2*n)
+        scalar b = exuber_dflt(o.end1, a + 0.2*n)
+        scalar c = exuber_dflt(o.start2, 0.6*n)
+        return {a, b, c, exuber_dflt(o.end2, c + 0.1*n)}
+    elif type == "ps1"
+        keys = "start end recover"
+        scalar a = exuber_dflt(o.start, 0.4*n)
+        scalar b = exuber_dflt(o.end, a + 0.2*n)
+        return {a, b, exuber_dflt(o.recover, b + 0.1*n)}
+    elif type == "ps2"
+        keys = "start1 end1 recover1 start2 end2 recover2"
+        scalar a = exuber_dflt(o.start1, 0.2*n)
+        scalar b = exuber_dflt(o.end1, a + 0.2*n)
+        scalar c = exuber_dflt(o.start2, 0.6*n)
+        scalar d = exuber_dflt(o.end2, c + 0.15*n)
+        return {a, b, exuber_dflt(o.recover1, b + 0.1*n), c, d, exuber_dflt(o.recover2, d + 0.1*n)}
+    elif type == "false"
+        keys = "start end"
+        return {exuber_dflt(o.start, floor(0.3*n)), exuber_dflt(o.end, floor(0.7*n))}
+    endif
+    keys = "start end"
+    scalar a = exuber_dflt(o.start, 0.4*n)
+    return {a, exuber_dflt(o.end, a + 0.15*n)}
+end function
+
+function void exuber_sim_check (string type, int n, const bundle o)
+    scalar big = 1e10
+    exuber_sim_range(type, o, "sigma sigma_e sigma_y tau r b0 burn amplitude g_alpha g_beta g_gamma c c1 c2", 0, big, 0, 0)
+    exuber_sim_range(type, o, "v_start coef_a", 0, big, 0, 0)
+    loop foreach k shocks coef_noise
+        if inbundle(o, "$k")
+            matrix v = vec(o.$k)
+            if rows(v) > 0 && (rows(v) != n-1 || sumc(!ok(v)) > 0)
+                printf "exuber_sim(\"%s\"): '$k' must have %d values, one for every date but the first\n", type, n-1
+                funcerr "wrong number of values"
+            endif
+        endif
+    endloop
+    if inbundle(o, "shift_dates")
+        matrix v = vec(o.shift_dates)
+        if rows(v) != nelem(o.shift_sizes)
+            funcerr "exuber_sim: shift_dates and shift_sizes must have the same number of values"
+        elif rows(v) > 0
+            if minc(v) < 2 || maxc(v) > n || maxc(abs(v - floor(v))) > 0
+                printf "exuber_sim: shift_dates must be whole numbers from 2 to %d\n", n
+                funcerr "invalid date"
+            endif
+        endif
+    endif
+    exuber_sim_range(type, o, "g_omega ratio kappa theta xi sv_tau eta", 0, big, 1, 0)
+    exuber_sim_range(type, o, "beta sv_phi phi psi p11 p22 break_at", 0, 1, 0, 0)
+    if type != "evans"
+        exuber_sim_range(type, o, "alpha", 0, 1, 0, 0)
+    endif
+    exuber_sim_range(type, o, "prob", 0, 1, 1, type == "rotermann")
+    exuber_sim_range(type, o, "a", 0, 1, 1, 1)
+    exuber_sim_range(type, o, "rho", -1, 1, 0, 0)
+    exuber_sim_range(type, o, "lambda1 lambda2", 0, big, 1, 0)
+    exuber_sim_range(type, o, "s0", 1, 2, 0, 0)
+    if type == "mar"
+        exuber_sim_range(type, o, "df", 0, big, 1, 0)
+        exuber_choice(o, "dist", defarray("cauchy", "t"), "exuber_sim")
+    else
+        exuber_sim_range(type, o, "df", 2, big, 1, 0)
+    endif
+    if inbundle(o, "d")
+        exuber_sim_range(type, o, "d", 0, 0.5, 1, 1)
+    endif
+    if instring(" psy1 psy2 ps1 ps2 common coexplosive false ", sprintf(" %s ", type))
+        string keys = ""
+        matrix D = exuber_sim_dates(type, n, o, &keys)
+        strings K = strsplit(keys, " ")
+        loop i=1..cols(D)
+            if D[i] < (i > 1 ? D[i-1] : 1) || D[i] > n + 1e-9
+                printf "exuber_sim(\"%s\"): '%s' = %g is not possible: the dates %s\n", type, K[i], D[i], strsub(keys, " ", ", ")
+                printf "must follow each other between 1 and %d\n", n
+                funcerr "invalid date"
+            endif
+        endloop
+    endif
+    if type == "false"
+        exuber_choice(o, "shape", defarray("triangular", "gaussian"), "exuber_sim")
+        matrix D = exuber_sim_dates(type, n, o, &keys)
+        scalar k = exuber_dflt(o.rise, floor((D[2]-D[1])/2))
+        if o.r <= 0 || k <= 0 || k >= D[2] - D[1]
+            funcerr "exuber_sim: false needs r > 0 and 0 < rise < end - start"
+        endif
+    elif type == "dividend"
+        exuber_choice(o, "output", defarray("price", "dividend"), "exuber_sim")
+        exuber_sim_range(type, o, "r", 0, big, 1, 0)
+    endif
+    if type == "common"
+        exuber_range(o, "series", 1, 1000, 1, "exuber_sim")
+    elif type == "coexplosive"
+        exuber_range(o, "lag", 10-n, n-10, 1, "exuber_sim")
+    elif type == "mar"
+        exuber_range(o, "burn", 0, 1e6, 1, "exuber_sim")
+    endif
+end function
+
+function scalar exuber_dflt (scalar x, scalar d)
+    return ok(x) ? x : d
+end function
+
+function matrix exuber_sim_make (string type, int n, const bundle o)
+    matrix e = zeros(n,1)
+    string keys = ""
+    if type == "psy1" || type == "psy2"
+        matrix D = exuber_sim_dates(type, n, o, &keys)
+        matrix G = D[1] ~ D[2] ~ D[2]
+        if type == "psy2"
+            G |= D[3] ~ D[4] ~ D[4]
+        endif
+        matrix sh = exuber_innovations(n-1, o)
+        scalar rho = 1 + o.c*n^(-o.alpha)
+        if type == "psy1" && inbundle(o, "shift_dates")
+            # one-period level shifts (Harvey et al. 2025)
+            loop i=1..nelem(o.shift_dates)
+                scalar at = o.shift_dates[i]
+                sh[at-1] += o.shift_sizes[i]
+            endloop
+            if nelem(o.coef_noise) > 0
+                # a root that varies at random (Kurozumi and Nishi 2025)
+                return exuber_sim_regimes(n, G, 0, rho, 1, sh, 0, o.coef_a*vec(o.coef_noise) ./ sqrt(n))
+            endif
+        endif
+        return exuber_sim_regimes(n, G, 0, rho, 1, sh, 0)
+    elif type == "shocks"
+        return exuber_innovations(n, o)
+    elif type == "ps1" || type == "ps2"
+        matrix G = mshape(exuber_sim_dates(type, n, o, &keys)', 3, type == "ps1" ? 1 : 2)'
+        return exuber_sim_regimes(n, G, o.c*n^(-o.eta), 1 + o.c1*n^(-o.alpha), \
+                               1 - o.c2*n^(-o.beta), exuber_innovations(n-1, o), 1)
+    elif type == "blanchard"
+        # Blanchard (1979); redrawn when a value is not positive, so that a
+        # new bubble can start
+        matrix b = o.b0 | zeros(n-1,1)
+        loop i=1..n-1
+            scalar grow = randgen1(u, 0, 1) < o.prob
+            scalar v = -1
+            loop k=1..1000
+                v = grow * (1+o.r)/o.prob * b[i] + o.sigma*randgen1(z, 0, 1)
+                if v > 0 || i == n-1
+                    break
+                endif
+            endloop
+            b[i+1] = v
+        endloop
+        return b
+    elif type == "rotermann"
+        matrix u = exp(o.sigma*mnormal(n,1) .- o.sigma^2/2)
+        matrix g = muniform(n,1) .< o.prob
+        matrix b = o.b0 | zeros(n-1,1)
+        loop i=1..n-1
+            b[i+1] = b[i]*u[i] * (g[i] ? 1/o.delta : (1-o.prob*o.delta)/(1-o.prob))
+        endloop
+        return b
+    elif type == "evans"
+        if o.delta <= 0 || o.delta >= (1+o.r)*o.alpha
+            funcerr "evans: needs 0 < delta < (1 + r) alpha"
+        endif
+        matrix u = exp(o.tau*mnormal(n,1) .- o.tau^2/2)
+        matrix g = muniform(n,1) .< o.prob
+        matrix b = exuber_dflt(o.b0, o.delta) | zeros(n-1,1)
+        loop i=1..n-1
+            if b[i] <= o.alpha
+                b[i+1] = (1+o.r)*b[i]*u[i+1]
+            else
+                b[i+1] = (o.delta + g[i+1]*(1+o.r)/o.prob*(b[i] - o.delta/(1+o.r)))*u[i+1]
+            endif
+        endloop
+        return b
+    elif type == "dividend"
+        # random walk with drift, in levels or in logs (West 1988)
+        scalar mu = exuber_dflt(o.mu, o.log ? 0.013 : 0.0373)
+        scalar sg = exuber_dflt(o.sigma, sqrt(o.log ? 0.016 : 0.1574))
+        if o.log
+            scalar g = exp(mu + sg^2/2) - 1
+            if g >= o.r
+                printf "exuber_sim: dividends grow by %.4f a period, so r must be larger than that\n", g
+                funcerr "no finite price"
+            endif
+            matrix d = 1.3 * exp(cum(0 | (mu .+ sg*mnormal(n-1,1))))
+            return o.output == "dividend" ? d : (1+g).*d ./ (o.r-g)
+        endif
+        matrix d = 1.3 + cum((mu + 1.3) | (mu .+ sg*mnormal(n-1,1)))
+        if o.output == "dividend"
+            return d
+        endif
+        return mu*(1+o.r)/o.r^2 .+ d./o.r
+    elif type == "common"
+        matrix f = exuber_sim_make("psy1", n, o)
+        return f * (2*muniform(1,o.series)) + o.sigma_e*mnormal(n,o.series)
+    elif type == "coexplosive"
+        matrix x = exuber_sim_make("psy1", n, o)
+        matrix z = zeros(n,1)
+        if o.phi_z != 0
+            bundle oz = o
+            oz.start = exuber_dflt(o.z_start, o.start)
+            oz.end = exuber_dflt(o.z_end, ok(o.z_start) ? NA : o.end)
+            exuber_sim_dates("psy1", n, oz, &keys)
+            z = exuber_sim_make("psy1", n, oz)
+        endif
+        matrix xl = NA * ones(n,1)
+        loop t=1..n
+            if t - o.lag >= 1 && t - o.lag <= n
+                xl[t] = x[t-o.lag]
+            endif
+        endloop
+        return x ~ (o.mu_y .+ o.phi_x.*xl + o.phi_z.*z + o.sigma_y*mnormal(n,1))
+    elif type == "tree"
+        matrix u = o.sigma*sqrt(1-o.rho^2)*mnormal(n,1)
+        u[1] = 0
+        scalar ph = o.rho
+        matrix x = o.mu .+ exuber_arfilter(u, {ph}, {0})
+        matrix p = cnorm(x)
+        p = (p .< 1e-10) ? 1e-10 : p
+        p = (p .> 1-1e-10) ? 1-1e-10 : p
+        matrix z = muniform(n,1) .< p
+        matrix k = z ./ (o.a*p)
+        matrix ep = (o.eta/(1-o.a)).*(1-k) + (o.eta/o.a).*(1-z)./(1-p)
+        matrix y = exuber_dflt(o.y0, o.eta/(1-o.a)) | zeros(n-1,1)
+        loop t=2..n
+            y[t] = k[t]*y[t-1] + ep[t]
+        endloop
+        return y
+    elif type == "mar"
+        scalar m = n + 2*o.burn
+        matrix ep = mrandgen(t, o.dist == "cauchy" ? 1 : o.df, m, 1)
+        scalar ps = o.psi
+        scalar ph = o.phi
+        matrix u = mreverse(exuber_arfilter(mreverse(ep), {ps}, {0}))
+        matrix v = exuber_arfilter(u, {ph}, {0})
+        return v[o.burn+1:o.burn+n]
+    elif type == "markov"
+        matrix v = muniform(n,1)
+        matrix s = o.s0 * ones(n,1)
+        matrix b = o.b0 | zeros(n-1,1)
+        loop t=2..n
+            scalar stay = s[t-1] == 1 ? o.p11 : o.p22
+            s[t] = v[t] < stay ? s[t-1] : 3 - s[t-1]
+            b[t] = b[t-1]/(s[t] == 1 ? o.lambda1 : o.lambda2) + o.sigma*randgen1(z, 0, 1)
+        endloop
+        return b
+    endif
+    # false bubble: a foreseen hump in dividend growth, no bubble at all
+    matrix D = exuber_sim_dates("false", n, o, &keys)
+    scalar a = D[1]
+    scalar b = D[2]
+    scalar k = exuber_dflt(o.rise, floor((b-a)/2))
+    matrix t = seq(1,n)'
+    matrix h = {}
+    if o.shape == "gaussian"
+        h = exp(-0.5*((t .- (a+k)) ./ ((b-a)/4)).^2) .* (t .>= a) .* (t .<= b)
+    else
+        h = ((t .>= a) .* (t .<= a+k)) .* (t.-a)./k
+        h += ((t .> a+k) .* (t .<= b)) .* (b.-t)./(b-a-k)
+    endif
+    h = o.amplitude .* h
+    matrix d = o.mu .+ h + o.sigma*mnormal(n,1)
+    d[1] = o.d0
+    d = cum(d)
+    scalar q = 1/(1+o.r)
+    matrix fw = zeros(n,1)
+    loop i=2..n
+        fw[n-i+1] = q*(fw[n-i+2] + h[n-i+2])
+    endloop
+    return o.mu*(1+o.r)/o.r^2 .+ d./o.r + fw./o.r
+end function

@@ -1,0 +1,38 @@
+# exuber: sample script
+# Dow Jones index, monthly averages, 1980-1989. The boom that ended in the
+# crash of October 1987 should show up as a bubble.
+set verbose off
+include exuber.gfn
+
+open djclose.gdt --quiet
+dataset compact 12 average
+smpl djclose --no-missing
+rename djclose dowjones
+
+# 1. Test for bubbles and date them. To save a plot, give a file name
+#    instead of "display", for example "bubbles.png".
+bundle b = exuber(dowjones, _(draws = 999, min_length = 3, seed = 1))
+exuber_plot(b, "display")
+exuber_plot(b, "display", _(what = "null"))
+
+# 2. How explosive was each period?
+exuber_root_table(b)
+
+# 3. The same test, robust to changing volatility
+bundle r = exuber(dowjones, _(test = "time", draws = 999, min_length = 3, seed = 1))
+
+# 4. Dates from a regression model with a start, a peak and a recovery
+bundle d = exuber_dates(dowjones, _(method = "hls"))
+exuber_plot(d, "display")
+
+# 5. Real-time monitoring: when would the alarm have sounded, had we
+#    started watching after the first 40% of the sample?
+bundle m = exuber_monitor(dowjones, _(train = 0.4, seed = 1))
+exuber_plot(m, "display")
+
+# 6. Several series: two simulated bubbles, one timeline
+series sim1 = exuber_sim("psy2", $nobs, _(seed = 7))
+series sim2 = exuber_sim("ps1", $nobs, _(seed = 8))
+list Y = dowjones sim1 sim2
+bundle p = exuber(Y, _(draws = 999, min_length = 3, seed = 1, verbose = 0))
+exuber_plot(p, "display", _(what = "timeline"))

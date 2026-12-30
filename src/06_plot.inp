@@ -1,0 +1,965 @@
+# ---------------------------------------------------------------------
+# 20. Plots
+# ---------------------------------------------------------------------
+
+function scalar exuber_nice (scalar range, scalar n)
+    # round step that gives about n intervals
+    if !ok(range) || range <= 0
+        return 1
+    endif
+    scalar raw = range / n
+    scalar p = 10^floor(log10(raw))
+    scalar f = raw / p
+    return p * (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10)
+end function
+
+function string exuber_esc (string s)
+    # quotes and backslashes would end or change a gnuplot string; every
+    # other character is safe because the texts are drawn "noenhanced"
+    s = regsub(s, "[\x5c]", "/")
+    return regsub(s, "[\x22\x27]", "’")
+end function
+
+function string exuber_tick (string s)
+    # tick labels are format strings: a per cent sign is written twice
+    return strsub(exuber_esc(s), "%", "%%")
+end function
+
+function string exuber_tics (const bundle b, bool wide)
+    # tick labels taken from the dates themselves when plain numbers would
+    # not be readable: a few years of daily or monthly data, or own labels
+    matrix x = b.x
+    scalar n = rows(x)
+    if b.xkind == 1
+        return ""
+    elif b.xkind == 2 && x[n] - x[1] >= 4
+        return ""
+    endif
+    strings S = b.lab
+    scalar w = 1
+    loop i=1..n
+        w = xmax(w, strlen(S[i]))
+    endloop
+    scalar k = xmin(n, xmax(2, floor((wide ? 78 : 34) / (w + 3))))
+    string t = ""
+    loop i=1..k
+        scalar j = round(1 + (n-1)*(i-0.5)/k)
+        t ~= sprintf("%s\"%s\" %.6f", i > 1 ? ", " : "", exuber_tick(S[j]), x[j])
+    endloop
+    return sprintf("set xtics (%s) noenhanced\n", t)
+end function
+
+function strings exuber_tags (const strings names)
+    # one file-name part per series, all different
+    scalar n = nelem(names)
+    strings S = array(n)
+    loop i=1..n
+        string a = regsub(names[i], "[^A-Za-z0-9]+", "_")
+        a = regsub(regsub(a, "^_", ""), "_$", "")
+        if strlen(a) == 0
+            a = sprintf("series_%d", i)
+        endif
+        loop j=1..i-1
+            if S[j] == a
+                a = sprintf("%s_%d", a, i)
+                break
+            endif
+        endloop
+        S[i] = a
+    endloop
+    return S
+end function
+
+function matrix exuber_which (const bundle b, string dest, const matrix pick, const matrix first)
+    # 0/1 per series: which ones to draw. pick: the numbers asked for. On the
+    # screen at most eight windows open; first: 1 for the series that go
+    # before the others.
+    scalar n = rows(first)
+    if rows(pick) > 0
+        matrix r = zeros(n,1)
+        loop i=1..rows(pick)
+            if pick[i] > n
+                printf "exuber_plot: series %d asked for, but the result has %d\n", pick[i], n
+                funcerr "no such series"
+            endif
+            r[pick[i]] = 1
+        endloop
+        return r
+    elif dest != "display" || n <= 8
+        return ones(n,1)
+    endif
+    matrix r = zeros(n,1)
+    scalar k = 0
+    loop pass=1..2
+        loop i=1..n
+            if k < 8 && r[i] == 0 && (pass == 2 || first[i] == 1)
+                r[i] = 1
+                k++
+            endif
+        endloop
+    endloop
+    printf "exuber_plot: 8 of the %d series are shown%s. Use series = i for another one,\n", n, \
+           sumc(first) > 0 ? ", those with a finding first" : ""
+    print "what = \"timeline\" for all in one plot, or a file name to save every plot."
+    return r
+end function
+
+function string exuber_shade (const matrix E, const matrix x, int first)
+    # shaded periods: red for rises, blue for falls. E as in exuber().
+    string s = ""
+    scalar n = rows(x)
+    scalar half = n > 1 ? (x[2]-x[1])/2 : 0.5
+    loop i=1..rows(E)
+        scalar e = E[i,6] ? E[i,3] : E[i,3]-1
+        string c = E[i,5] > 0 ? "#f3b7a6" : "#b5cdea"
+        s ~= sprintf("set object %d rect from %.6f, graph 0 to %.6f, graph 1 behind fc rgb \"%s\" fs solid 0.75 noborder\n", \
+             first+i, x[E[i,1]]-half, x[e]+half, c)
+    endloop
+    return s
+end function
+
+function string exuber_vline (scalar x, int id, string color, string text, string just)
+    string s = sprintf("set arrow %d from %.6f, graph 0 to %.6f, graph 1 nohead lc rgb \"%s\" lw 2 dt 2\n", \
+               id, x, x, color)
+    if strlen(text) > 0
+        # above the frame, so that it never covers the series
+        s ~= sprintf("set label %d \"%s\" at %.6f, graph 1.06 %s tc rgb \"%s\" noenhanced\n", id, text, x, just, color)
+    endif
+    return s
+end function
+
+function string exuber_panel (const matrix M0, const strings names, const strings look,
+                           string title, string extra, bool zero, bool wide)
+    # one time-series panel as a plot specification. Last column of M0: dates.
+    matrix M = M0
+    scalar k = cols(M) - 1
+    matrix x = M[,k+1]
+    string lt = ""
+    loop i=1..k
+        lt ~= sprintf("set linetype %d %s\n", i, look[i])
+    endloop
+    strings cv = names
+    cv = cv + defarray(" ")
+    cnameset(M, cv)
+    matrix all = vec(M[,1:k])
+    all = selifr(all, ok(all))
+    scalar lo = minc(all)
+    scalar hi = maxc(all)
+    if zero
+        lo = xmin(lo, 0)
+        hi = xmax(hi, 0)
+    endif
+    scalar ys = exuber_nice(hi-lo, 4)
+    scalar xs = exuber_nice(maxc(x)-minc(x), wide ? 8 : 4)
+    if xs > 1 && xs < 5
+        xs = xs <= 2 ? 2 : 5
+    elif xs == 25
+        xs = 20
+    endif
+    string z = zero ? "set xzeroaxis lt 1 lc rgb \"#999999\" lw 1" : "unset xzeroaxis"
+    plot M
+        options with-lines fit=none single-yaxis
+        literal unset object
+        literal unset arrow
+        literal unset label
+        printf "%s", lt
+        printf "set title \"%s\" noenhanced", title
+        literal unset xlabel
+        literal unset ylabel
+        printf "%s", z
+        printf "set xtics %g", xs
+        literal set format x "%g"
+        printf "set ytics %g", ys
+        printf "set xrange [%.6f:%.6f]", minc(x), maxc(x)
+        literal set offsets 0, 0, graph 0.05, graph 0.03
+        literal set key below center horizontal Left reverse samplen 2 noenhanced
+        printf "%s", wide ? sprintf("set lmargin 8\n") : ""
+        printf "%s", extra
+    end plot --outbuf=spec
+    return spec
+end function
+
+function string exuber_top (string nm, string text)
+    # panel title: with the series name only where windows have no title
+    # of their own (gretl before 2024b)
+    if $version >= 20241
+        return toupper(substr(text,1,1)) ~ substr(text, 2, strlen(text))
+    endif
+    return sprintf("%s: %s", nm, text)
+end function
+
+function void exuber_show (const strings P0, string dest, string title, int rows, int cols,
+                        int w, int h, scalar fs, string tag[null])
+    # draw an array of panels in one window or file
+    strings P = P0
+    string t = exuber_esc(title)
+    string where = dest
+    scalar f = round(10*fs)
+    scalar plain = nelem(P) == 1 || $version < 20241 || strlen(t) == 0
+    scalar fail = 0
+    if dest == "display"
+        if plain
+            catch gridplot P --rows=rows --width=w --height=h --fontsize=f --output=display
+        else
+            catch gridplot P --rows=rows --width=w --height=h --fontsize=f --title="@t" --output=display
+        endif
+        fail = $error
+        if !fail
+            return
+        endif
+        # no screen: save to the working folder instead
+        if exists(tag)
+            where = tag ~ ".png"
+        else
+            where = strlen(t) > 0 ? regsub(t, "[^A-Za-z0-9]+", "_") ~ ".png" : "exuber_plot.png"
+        endif
+        printf "(no screen: plot saved as %s)\n", where
+    endif
+    if plain
+        gridplot P --rows=rows --width=w --height=h --fontsize=f --output="@where"
+    else
+        gridplot P --rows=rows --width=w --height=h --fontsize=f --title="@t" --output="@where"
+    endif
+end function
+
+function string exuber_dest (string dest, string tag, bool many)
+    # file name of one of several windows
+    if dest == "display" || !many
+        return dest
+    endif
+    string ext = regsub(dest, "^.*[.]", "")
+    string base = substr(dest, 1, strlen(dest) - strlen(ext) - 1)
+    return sprintf("%s_%s.%s", base, tag, ext)
+end function
+
+function string exuber_file (string dest)
+    # "display", or a file name with an extension that gretl can draw
+    if dest == "display"
+        return dest
+    elif strlen(dest) == 0
+        funcerr "exuber_plot: give a file name, or \"display\""
+    endif
+    string name = regsub(dest, "^.*[/\x5c]", "")
+    if !instring(name, ".")
+        return dest ~ ".png"
+    endif
+    string ext = tolower(regsub(name, "^.*[.]", ""))
+    if exuber_find(defarray("png", "pdf", "svg", "eps", "emf"), ext) == 0
+        printf "exuber_plot: cannot draw a '.%s' file; use .png, .pdf, .svg, .eps or .emf\n", ext
+        funcerr "unknown file type"
+    endif
+    return dest
+end function
+
+function void exuber_draw (const strings P, string dest, string title, const bundle o)
+    # up to six equal panels per window, rows of three; more windows if needed
+    scalar n = nelem(P)
+    if o.separate && n > 1
+        loop i=1..n
+            strings Q = defarray(P[i])
+            string d = exuber_dest(dest, sprintf("panel%d", i), 1)
+            exuber_show(Q, d, "", 1, 1, 1000, 480, o.scale)
+        endloop
+        return
+    endif
+    scalar nw = ceil(n/6)
+    loop k=1..nw
+        scalar a = (k-1)*6 + 1
+        scalar e = xmin(k*6, n)
+        scalar m = e - a + 1
+        strings Q = P[a:e]
+        string d = exuber_dest(dest, sprintf("part%d", k), nw > 1)
+        scalar nc = n == 1 ? 1 : (n == 2 || n == 4 ? 2 : 3)
+        scalar nr = ceil(m/nc)
+        scalar nk = nr == 1 ? m : nc
+        scalar W = n == 1 ? 1000 : (nr == 1 && nw > 1 ? 400*m : 1200)
+        scalar H = n == 1 ? 480 : (nr == 1 ? (nw > 1 ? 325 : 430) : 650)
+        exuber_show(Q, d, title, nr, nk, W, H, o.scale * (nr > 1 || nc == 3 ? 0.9 : 1))
+    endloop
+end function
+
+function string exuber_rowfont (scalar n, scalar h, scalar fs)
+    # size of the series names on the left of a plot with n rows, h pixels high
+    return sprintf("font \",%d\"", floor(xmin(10*fs, 0.62*(h-110)/n)))
+end function
+
+function string exuber_dots (const strings names, const matrix v, const matrix lo, const matrix hi,
+                          const matrix cr, scalar ref, string title, string xlab, string rowfont)
+    # one row per series: value, interval or critical value
+    scalar n = rows(v)
+    matrix M = seq(n,1)' ~ v
+    if n == 1
+        # a plot needs two points
+        M = M | M
+    endif
+    string s = ""
+    string yt = ""
+    matrix all = v | (rows(lo) > 0 ? lo | hi : {}) | (rows(cr) > 0 ? cr : {}) | (ok(ref) ? ref : {})
+    all = selifr(all, ok(all))
+    loop i=1..n
+        scalar p = n - i + 1
+        yt ~= sprintf("%s\"%s\" %d", i > 1 ? ", " : "", exuber_tick(names[i]), p)
+        if rows(lo) > 0
+            if ok(lo[i]) && ok(hi[i])
+                s ~= sprintf("set arrow %d from %.10g,%d to %.10g,%d nohead lc rgb \"#1f5aa6\" lw 3\n", i, lo[i], p, hi[i], p)
+            endif
+        endif
+        if rows(cr) > 0 && ok(rows(cr) > 0 ? cr[i] : 0)
+            s ~= sprintf("set arrow %d from %.10g,%.2f to %.10g,%.2f nohead lc rgb \"#c0392b\" lw 3\n", n+i, cr[i], p-0.3, cr[i], p+0.3)
+        endif
+    endloop
+    if ok(ref)
+        s ~= sprintf("set arrow %d from %.10g, graph 0 to %.10g, graph 1 nohead lc rgb \"#777777\" lw 2 dt 2\n", 2*n+1, ref, ref)
+    endif
+    scalar pad = 0.08*(maxc(all)-minc(all))
+    # all values the same: leave some room around them
+    pad = xmax(pad, 1e-4*xmax(abs(maxc(all)), 1))
+    cnameset(M, "statistic x")
+    plot M
+        options fit=none single-yaxis
+        literal unset object
+        literal unset arrow
+        literal unset label
+        literal set linetype 1 lc rgb "#1f5aa6" pt 7 ps 2
+        printf "set title \"%s\" noenhanced", title
+        printf "set xlabel \"%s\"", xlab
+        literal unset ylabel
+        literal unset key
+        literal unset xzeroaxis
+        printf "set ytics (%s) %s noenhanced", yt, rowfont
+        printf "set xtics %g", exuber_nice(maxc(all)-minc(all)+2*pad, 6)
+        printf "set yrange [0.4:%.1f]", n+0.6
+        printf "set xrange [%.10g:%.10g]", minc(all)-pad, maxc(all)+pad
+        printf "%s", s
+    end plot --outbuf=spec
+    return spec
+end function
+
+function string exuber_density (const matrix d, scalar stat, const matrix cv, string name)
+    # density of the simulated statistic, with the statistic and the 95%
+    # critical value as vertical lines named in the legend below
+    matrix K = kdensity(d)
+    scalar lo = xmin(minc(K[,1]), stat)
+    scalar hi = xmax(maxc(K[,1]), stat)
+    scalar pad = xmax(0.05*(hi-lo), 1e-3)
+    scalar top = 1.08 * maxc(K[,2])
+    scalar n = rows(K)
+    # each line is two extra rows, missing in the other columns
+    matrix M = NA * ones(n+4, 4)
+    M[1:n,1] = K[,2]
+    M[1:n,4] = K[,1]
+    M[n+1:n+2,2] = {0; top}
+    M[n+1:n+2,4] = {stat; stat}
+    M[n+3:n+4,3] = {0; top}
+    M[n+3:n+4,4] = {cv[2]; cv[2]}
+    strings nm = defarray("no bubble", name, "95% critical value", " ")
+    cnameset(M, nm)
+    plot M
+        options with-lines fit=none single-yaxis
+        literal unset object
+        literal unset arrow
+        literal unset label
+        literal set linetype 1 lc rgb "#555555" lw 3
+        literal set linetype 2 lc rgb "#1f5aa6" lw 2.5 dt 2
+        literal set linetype 3 lc rgb "#c0392b" lw 2.5 dt 2
+        printf "set title \"%s = %.2f, 95%% critical value %.2f\"", name, stat, cv[2]
+        literal unset xlabel
+        literal unset ylabel
+        literal set key below center horizontal Left reverse samplen 2 noenhanced
+        printf "set xtics %g", exuber_nice(hi-lo, 5)
+        printf "set ytics %g", exuber_nice(maxc(K[,2]), 4)
+        printf "set xrange [%.6f:%.6f]", lo-pad, hi+pad
+        printf "set yrange [0:%.6f]", top
+    end plot --outbuf=spec
+    return spec
+end function
+
+function string exuber_heat (const matrix gap, scalar top, bool up)
+    # colour of a cell: six steps, darker further above the critical value
+    strings R = defarray("#f6d3c9", "#efb09f", "#e58b75", "#d9654b", "#bf4127", "#8f2a15")
+    strings B = defarray("#d5e0ef", "#b0c6e2", "#86a7d1", "#5d87bd", "#3b67a0", "#234673")
+    scalar k = xmin(xmax(ceil(6*gap[1]/top), 1), 6)
+    return up ? R[k] : B[k]
+end function
+
+function string exuber_timeline (const bundle b, scalar i1, scalar i2, string rowfont, bool heat, scalar fs)
+    # one row per series, from i1 to i2, with its explosive periods: bars with
+    # the peak and the length, or cells that show the size of the statistic.
+    # With a panel test the panel gets a row of its own at the bottom.
+    scalar wp = inbundle(b, "P") && i2 == nelem(b.S)
+    scalar n = i2 - i1 + 1 + wp
+    matrix x = b.x
+    scalar half = (x[2]-x[1])/2
+    scalar span = maxc(x) - minc(x)
+    string yt = ""
+    string s = ""
+    string pk = ""
+    string white = "#ffffff"
+    string black = "#222222"
+    string ground = "#f1f0ec"
+    scalar id = 0
+    scalar np = 0
+    scalar li = exuber_level_index(b.level, "exuber_plot")
+    # largest distance from the critical value, for the colours
+    scalar top = 0
+    matrix gap = {}
+    if heat
+        loop i=i1..i2
+            bundle q = b.S[i]
+            gap = b.date_by == "sadf" ? q.badf - q.badf_cv[,li] : q.bsadf - q.bsadf_cv[,li]
+            matrix E = q.episodes
+            loop k=1..rows(E)
+                scalar e = E[k,6] ? E[k,3] : E[k,3]-1
+                top = xmax(top, maxc(gap[E[k,1]-q.first+1:e-q.first+1]))
+            endloop
+        endloop
+        if wp
+            bundle q = b.P
+            gap = q.bsadf - q.bsadf_cv[,li]
+            top = xmax(top, maxc(gap, 1))
+        endif
+    endif
+    loop i=1..n
+        scalar isp = wp && i == n
+        bundle q = isp ? b.P : b.S[i1+i-1]
+        scalar p = n - i + 1
+        yt ~= sprintf("%s\"%s\" %d", i > 1 ? ", " : "", isp ? "panel" : exuber_tick(q.name), p)
+        matrix E = q.episodes
+        if heat
+            id++
+            s ~= sprintf("set object %d rect from %.6f, %.2f to %.6f, %.2f fc rgb \"%s\" fs solid 1 noborder\n", \
+                 id, x[1]-half, p-0.32, x[rows(x)]+half, p+0.32, ground)
+            gap = isp || b.date_by != "sadf" ? q.bsadf - q.bsadf_cv[,li] : q.badf - q.badf_cv[,li]
+        endif
+        loop k=1..rows(E)
+            scalar e = E[k,6] ? E[k,3] : E[k,3]-1
+            if heat
+                # neighbours of the same colour are drawn as one cell
+                scalar from = E[k,1]
+                string c0 = exuber_heat(gap[from-q.first+1], top, E[k,5] > 0)
+                loop t=E[k,1]+1..e+1
+                    string c1 = ""
+                    if t <= e
+                        c1 = exuber_heat(gap[t-q.first+1], top, E[k,5] > 0)
+                    endif
+                    if c1 != c0
+                        id++
+                        s ~= sprintf("set object %d rect from %.6f, %.2f to %.6f, %.2f fc rgb \"%s\" fs solid 1 noborder\n", \
+                             id, x[from]-half, p-0.32, x[t-1]+half, p+0.32, c0)
+                        from = t
+                        c0 = c1
+                    endif
+                endloop
+                continue
+            endif
+            id++
+            s ~= sprintf("set object %d rect from %.6f, %.2f to %.6f, %.2f fc rgb \"%s\" fs solid 1 noborder\n", \
+                 id, x[E[k,1]]-half, p-0.22, x[e]+half, p+0.22, E[k,5] > 0 ? "#d9583b" : "#3f7fc4")
+            if !isp
+                np++
+                pk ~= sprintf("set object %d circle at %.6f, %d size graph 0.005 front fc rgb \"%s\" fs solid 1 border lc rgb \"%s\"\n", \
+                      1000+np, x[E[k,2]], p, white, black)
+            endif
+            if n <= 12 && x[e] - x[E[k,1]] >= 0.045*span
+                pk ~= sprintf("set label %d \"%d\" at %.6f, %.2f center tc rgb \"%s\" font \",%d\"\n", \
+                      id, E[k,4], (x[E[k,1]]+x[e])/2, p+0.36, black, floor(8*fs))
+            endif
+        endloop
+    endloop
+    matrix M = (0.45*ones(rows(x),1)) ~ x
+    cnameset(M, "base x")
+    scalar xs = exuber_nice(maxc(x)-minc(x), 8)
+    if xs > 1 && xs < 5
+        xs = xs <= 2 ? 2 : 5
+    endif
+    string ti = "Explosive periods (red: rising, blue: falling, dot: peak)"
+    if heat
+        ti = sprintf("Distance above the %d%% critical value (darker: further)", 100*b.level)
+    endif
+    plot M
+        options with-lines fit=none single-yaxis
+        literal unset object
+        literal unset arrow
+        literal unset label
+        literal set linetype 1 lc rgb "#ffffff" lw 1
+        printf "set title \"%s\"", ti
+        literal unset xlabel
+        literal unset ylabel
+        literal unset key
+        literal unset xzeroaxis
+        literal set grid xtics lc rgb "#dddddd"
+        printf "set ytics (%s) %s noenhanced", yt, rowfont
+        printf "set xtics %g", xs
+        literal set format x "%g"
+        printf "%s", exuber_tics(b, 1)
+        printf "set yrange [0.4:%.1f]", n+0.6
+        printf "set xrange [%.6f:%.6f]", minc(x), maxc(x)
+        literal set offsets 0, 0, graph 0.05, graph 0.03
+        printf "%s", s
+        printf "%s", pk
+    end plot --outbuf=spec
+    return spec
+end function
+
+function string exuber_excess (const matrix E, const matrix st, const matrix cr, const matrix x, scalar first)
+    # the area between the statistic and its critical value in each period.
+    # x: dates of st. The edges are the points where the two lines cross.
+    string s = ""
+    scalar n = rows(st)
+    loop i=1..rows(E)
+        scalar a = E[i,1] - first + 1
+        scalar e = (E[i,6] ? E[i,3] : E[i,3]-1) - first + 1
+        string up = ""
+        string dn = ""
+        if a > 1
+            scalar g0 = st[a-1] - cr[a-1]
+            scalar g1 = st[a] - cr[a]
+            if ok(g0) && g1 > g0
+                scalar w = -g0/(g1-g0)
+                up ~= sprintf("%.6f,%.6f to ", x[a-1] + w*(x[a]-x[a-1]), cr[a-1] + w*(cr[a]-cr[a-1]))
+            endif
+        endif
+        loop t=a..e
+            up ~= sprintf("%.6f,%.6f to ", x[t], st[t])
+        endloop
+        if e < n
+            scalar g0 = st[e] - cr[e]
+            scalar g1 = st[e+1] - cr[e+1]
+            if ok(g1) && g1 < g0
+                scalar w = g0/(g0-g1)
+                up ~= sprintf("%.6f,%.6f to ", x[e] + w*(x[e+1]-x[e]), cr[e] + w*(cr[e+1]-cr[e]))
+            endif
+        endif
+        loop k=0..e-a
+            dn ~= sprintf("%.6f,%.6f to ", x[e-k], cr[e-k])
+        endloop
+        string z = regsub(up, " to .*$", "")
+        s ~= sprintf("set object %d polygon from %s%s%s back fc rgb \"%s\" fs solid 0.8 noborder\n", \
+             200+i, up, dn, z, E[i,5] > 0 ? "#e8765b" : "#7fa6d6")
+    endloop
+    return s
+end function
+
+function void exuber_plot_test (const bundle b, string dest, string what, const bundle o)
+    scalar li = exuber_level_index(b.level, "exuber_plot")
+    string lev = sprintf("%d%% critical value", 100*b.level)
+    strings look = defarray("lc rgb \"#1f5aa6\" lw 2", "lc rgb \"#c0392b\" lw 2 dt 2")
+    strings ink = defarray("lc rgb \"#222222\" lw 2")
+    matrix x = b.x
+    if what == "heatmap" && b.date_by == "svadf"
+        funcerr "exuber_plot: what = heatmap needs critical values; date_by = svadf has none"
+    elif what == "timeline" || what == "heatmap"
+        # at most 30 series in one plot, so that the names stay readable
+        scalar n = nelem(b.S)
+        scalar np = ceil(n/30)
+        loop k=1..np
+            scalar i1 = (k-1)*30 + 1
+            scalar i2 = xmin(k*30, n)
+            scalar nr = i2 - i1 + 1 + (inbundle(b, "P") && i2 == n)
+            scalar h = xmin(180+60*nr, 650)
+            string rf = exuber_rowfont(nr, h, o.scale)
+            strings P = defarray(exuber_timeline(b, i1, i2, rf, what == "heatmap", o.scale))
+            string pt = sprintf("part%d", k)
+            exuber_show(P, exuber_dest(dest, pt, np > 1), "", 1, 1, 1000, h, o.scale, (what == "heatmap" ? "Heatmap_" : "Timeline_") ~ pt)
+        endloop
+        return
+    elif what == "roots"
+        exuber_plot_roots(b, dest, o)
+        return
+    elif what == "panel"
+        if !inbundle(b, "P")
+            funcerr "exuber_plot: no panel result; use panel = 1 in exuber()"
+        endif
+        bundle p = b.P
+        scalar n = rows(p.bsadf)
+        matrix k = seq(p.first, p.first+n-1)'
+        string sh = exuber_shade(p.episodes, x, 0) ~ exuber_tics(b, 1)
+        strings P = array(0)
+        matrix Z = {}
+        loop i=1..nelem(b.S)
+            matrix v = b.S[i].y
+            Z ~= (v .- meanc(v)) ./ sdc(v)
+        endloop
+        matrix k0 = seq(b.S[1].t0+1, b.S[1].t0+rows(Z))'
+        strings nz = defarray("average")
+        string t1 = sprintf("Average of the %d series (standardised)", b.N)
+        P += exuber_panel(meanr(Z) ~ x[k0], nz, ink, t1, sh ~ sprintf("unset key\n"), 0, 1)
+        strings nm = defarray("panel BSADF", lev)
+        P += exuber_panel(p.bsadf ~ p.bsadf_cv[,li] ~ x[k], nm, look, "Panel test (BSADF averaged over the series)", \
+             sh ~ sprintf("set xrange [%.6f:%.6f]\n", minc(x), maxc(x)), 1, 1)
+        exuber_show(P, dest, "Exuberance in the panel", 2, 1, 1200, 650, o.scale)
+        return
+    endif
+    scalar n = nelem(b.S)
+    strings names = array(n)
+    matrix found = zeros(n,1)
+    loop i=1..n
+        names[i] = b.S[i].name
+        found[i] = rows(b.S[i].episodes) > 0
+    endloop
+    strings tags = exuber_tags(names)
+    matrix sel = exuber_which(b, dest, o.series, found)
+    loop i=1..n
+        if !sel[i]
+            continue
+        endif
+        bundle s = b.S[i]
+        string nm = exuber_esc(s.name)
+        string d = exuber_dest(dest, tags[i], sumc(sel) > 1)
+        strings P = array(0)
+        if what == "null" && rows(s.draws) == 0
+            funcerr "exuber_plot: what = null needs simulated critical values, not the ready-made table"
+        elif what == "null" && minr(sumc(ok(s.draws))) < 30
+            funcerr "exuber_plot: what = null needs at least 30 simulation draws"
+        elif what == "null"
+            loop j=2..3
+                matrix dr = selifr(s.draws[,j], ok(s.draws[,j]))
+                if !ok(s.stat[j])
+                    funcerr "exuber_plot: SADF is missing for this series"
+                endif
+                P += exuber_density(dr, s.stat[j], s.cv[j,], j == 2 ? "SADF" : "GSADF")
+            endloop
+            exuber_show(P, d, sprintf("%s: statistics and their distribution without a bubble", nm), 2, 1, 1000, 650, o.scale, "Distribution_" ~ tags[i])
+            continue
+        endif
+        scalar sadf = b.date_by != "gsadf"
+        matrix st = sadf ? s.badf : s.bsadf
+        matrix cr = sadf ? s.badf_cv[,li] : s.bsadf_cv[,li]
+        string sn = sadf ? "BADF" : "BSADF"
+        strings nn = defarray(sn, lev)
+        if b.date_by == "svadf"
+            matrix tt = s.first - s.t0 - 1 + seq(1,rows(st))'
+            cr = log(tt)/10
+            nn = defarray(sn, "start threshold log(t)/10")
+        endif
+        string sh = (o.shade == "none" ? "" : exuber_shade(s.episodes, x, 0)) ~ exuber_tics(b, 1)
+        matrix k0 = seq(s.t0+1, s.t0+rows(s.y))'
+        matrix k = seq(s.first, s.first+rows(st)-1)'
+        strings ny = defarray(nm)
+        string xr = sprintf("set xrange [%.6f:%.6f]\n", x[k0[1]], x[k0[rows(k0)]])
+        string t1 = o.shade == "none" ? "series" : "series with explosive periods shaded"
+        string t2 = sadf ? "ADF statistic up to each date (BADF)" : "Largest ADF statistic ending at each date (BSADF)"
+        if o.separate || o.show != "both"
+            # windows of one panel have no title of their own
+            t1 = sprintf("%s: %s", nm, t1)
+            t2 = sprintf("%s: %s", nm, t2)
+        else
+            t1 = exuber_top(nm, t1)
+        endif
+        P += exuber_panel(s.y ~ x[k0], ny, ink, t1, sh ~ sprintf("unset key\n"), 0, 1)
+        if o.shade == "excess"
+            sh = exuber_excess(s.episodes, st, cr, x[k], s.first) ~ exuber_tics(b, 1)
+        endif
+        P += exuber_panel(st ~ cr ~ x[k], nn, look, t2, sh ~ xr, 1, 1)
+        if o.show != "both"
+            scalar j = o.show == "series" ? 1 : 2
+            strings Q = defarray(P[j])
+            exuber_show(Q, d, j == 1 ? sprintf("Bubbles in %s", nm) : sprintf("Test for bubbles in %s", nm), 1, 1, 1000, 480, \
+                        o.scale, sprintf("Bubbles_in_%s_%s", tags[i], o.show))
+        elif o.separate
+            loop j=1..2
+                strings Q = defarray(P[j])
+                string jt = j == 1 ? "series" : "test"
+                exuber_show(Q, exuber_dest(d, jt, 1), "", 1, 1, 1000, 480, o.scale, sprintf("Bubbles_in_%s_%s", tags[i], jt))
+            endloop
+        else
+            exuber_show(P, d, sprintf("Bubbles in %s", nm), 2, 1, 1200, 650, o.scale, "Bubbles_in_" ~ tags[i])
+        endif
+    endloop
+end function
+
+function void exuber_plot_roots (const bundle b, string dest, const bundle o)
+    # the root of every explosive period with its interval
+    matrix R = exuber_root_table(b, b.level, "normal", 0)
+    if rows(R) == 0
+        funcerr "exuber_plot: no explosive period of at least three observations"
+    endif
+    scalar n = rows(R)
+    strings nm = array(n)
+    loop i=1..n
+        string a = exuber_date(b.lab, R[i,2])
+        nm[i] = nelem(b.S) == 1 ? a : sprintf("%s, %s", b.S[R[i,1]].name, a)
+    endloop
+    scalar np = ceil(n/30)
+    loop q=1..np
+        scalar i1 = (q-1)*30 + 1
+        scalar i2 = xmin(q*30, n)
+        scalar h = xmin(230+50*(i2-i1+1), 650)
+        string rf = exuber_rowfont(i2-i1+1, h, o.scale)
+        strings ni = nm[i1:i2]
+        matrix r = R[i1:i2,]
+        string ti = sprintf("Root of each explosive period (by start) and its %d%% interval", 100*b.level)
+        strings P = defarray(exuber_dots(ni, r[,4], r[,7], r[,8], {}, 1, ti, "root (1: random walk)", rf))
+        string pt = sprintf("part%d", q)
+        exuber_show(P, exuber_dest(dest, pt, np > 1), "", 1, 1, 1000, h, o.scale, "Roots_" ~ pt)
+    endloop
+end function
+
+function void exuber_plot_fit (const bundle b, string dest, const bundle o)
+    # the series and the exponential path that its estimated root implies
+    strings P = array(0)
+    matrix x = b.x
+    matrix sel = exuber_which(b, "", o.series, ones(b.N,1))
+    scalar wide = sumc(sel) == 1 || o.separate
+    strings look = defarray("lc rgb \"#222222\" lw 2", "lc rgb \"#c0392b\" lw 2 dt 2")
+    loop i=1..b.N
+        if !sel[i]
+            continue
+        endif
+        bundle s = b.S[i]
+        scalar T = rows(s.y)
+        matrix k = seq(s.t0+1, s.t0+T)'
+        matrix f = s.y[1] * b.results[i,1].^seq(0,T-1)'
+        strings nn = defarray("series", "fitted path")
+        string ti = sprintf("%s: root %.4f", exuber_esc(b.names[i]), b.results[i,1])
+        P += exuber_panel(s.y ~ f ~ x[k], nn, look, ti, exuber_tics(b, wide), 0, wide)
+    endloop
+    exuber_draw(P, dest, "Series and the path of its estimated root", o)
+end function
+
+function void exuber_plot_monitor (const bundle b, string dest, const bundle o)
+    strings look = defarray("lc rgb \"#1f5aa6\" lw 2", "lc rgb \"#c0392b\" lw 2 dt 2")
+    strings ink = defarray("lc rgb \"#222222\" lw 2")
+    matrix x = b.x
+    strings tags = exuber_tags(b.names)
+    matrix sel = exuber_which(b, dest, o.series, ok(b.alarm))
+    loop i=1..b.N
+        if !sel[i]
+            continue
+        endif
+        bundle s = b.S[i]
+        string nm = exuber_esc(b.names[i])
+        matrix k0 = seq(s.t0+1, s.t0+s.T)'
+        matrix k = seq(s.first, s.first+rows(s.stat)-1)'
+        string xr = sprintf("set xrange [%.6f:%.6f]\n", x[k0[1]], x[k0[s.T]])
+        string gr = sprintf("set object 1 rect from graph 0, graph 0 to %.6f, graph 1 behind fc rgb \"#e8e8e8\" fs solid 1 noborder\n", x[s.t0+s.train])
+        gr ~= exuber_tics(b, 1)
+        string al = ""
+        string w = "no alarm"
+        if ok(s.alarm)
+            al = exuber_vline(x[s.alarm], 1, "#c0392b", "", "")
+            w = sprintf("alarm in %s", exuber_date(b.lab, s.alarm))
+        endif
+        strings P = array(0)
+        strings ny = defarray(nm)
+        P += exuber_panel(s.y ~ x[k0], ny, ink, exuber_top(nm, sprintf("training sample shaded, %s", w)), gr ~ al ~ sprintf("unset key\n"), 0, 1)
+        strings nn = defarray("statistic", "boundary")
+        # the boundary counts after the training sample only
+        matrix bd = s.bound
+        loop t=1..rows(bd)
+            if k[t] < s.from
+                bd[t] = NA
+            endif
+        endloop
+        P += exuber_panel(s.stat ~ bd ~ x[k], nn, look, "Monitoring statistic and boundary", gr ~ al ~ xr, 1, 1)
+        string d = exuber_dest(dest, tags[i], sumc(sel) > 1)
+        exuber_show(P, d, sprintf("Real-time monitoring of %s", nm), 2, 1, 1200, 650, o.scale, "Monitoring_" ~ tags[i])
+    endloop
+end function
+
+function void exuber_plot_dates (const bundle b, string dest, const bundle o)
+    strings ink = defarray("lc rgb \"#222222\" lw 2")
+    strings P = array(0)
+    matrix x = b.x
+    matrix sel = exuber_which(b, "", o.series, ones(b.N,1))
+    scalar wide = sumc(sel) == 1 || o.separate
+    loop i=1..b.N
+        if !sel[i]
+            continue
+        endif
+        bundle s = b.S[i]
+        string nm = exuber_esc(b.names[i])
+        matrix k0 = seq(s.t0+1, s.t0+rows(s.y))'
+        string v = exuber_tics(b, wide)
+        scalar id = 0
+        # share of the axis that one letter takes, and the parts in use
+        scalar cw = (wide ? 0.0105 : 0.028) * o.scale / 1.5
+        matrix busy = {}
+        scalar x0 = x[k0[1]]
+        scalar xr = x[k0[rows(k0)]] - x0
+        loop r=1..rows(b.dates)
+            if b.dates[r,1] != i
+                continue
+            endif
+            loop c=2..4
+                scalar t = b.dates[r,c]
+                if ok(t)
+                    id++
+                    string col = c == 2 ? "#d9583b" : (c == 3 ? "#1f5aa6" : "#2e8b57")
+                    string tx = c == 2 ? "start" : (c == 3 ? (b.method == "recovery" ? "crisis" : "peak") : "recovery")
+                    strings js = defarray("right", "center", "left")
+                    if c == 3
+                        js = defarray("center", "right", "left")
+                    elif c == 4
+                        js = defarray("left", "center", "right")
+                    endif
+                    scalar at = (x[t] - x0) / xr
+                    scalar w = strlen(tx) * cw
+                    string use = ""
+                    loop q=1..3
+                        scalar a = at - (js[q] == "right" ? w : (js[q] == "center" ? w/2 : 0))
+                        scalar hit = 0
+                        loop h=1..rows(busy)
+                            hit = hit || (a < busy[h,2] + cw && a + w + cw > busy[h,1])
+                        endloop
+                        if !hit
+                            use = js[q]
+                            busy |= a ~ (a+w)
+                            break
+                        endif
+                    endloop
+                    v ~= exuber_vline(x[t], id, col, strlen(use) > 0 ? tx : "", use)
+                endif
+            endloop
+        endloop
+        strings ny = defarray(nm)
+        string ti = nm
+        if wide
+            ti = sprintf("Bubble dates in %s (%s)", nm, b.method == "recovery" ? "reverse regression" : toupper(b.method))
+        endif
+        v ~= sprintf("unset key\nset title offset 0,%.1f\n", wide ? 0.8 : 0.3)
+        P += exuber_panel(s.y ~ x[k0], ny, ink, ti, v, 0, wide)
+    endloop
+    string wt = sprintf("Bubble dates (%s): start red, peak blue, recovery green", toupper(b.method))
+    if b.method == "recovery"
+        wt = "Reverse regression: crisis blue, recovery green"
+    endif
+    exuber_draw(P, dest, wt, o)
+end function
+
+function void exuber_plot_single (const bundle b, string dest, const bundle o)
+    string m = b.method
+    matrix R = b.results
+    strings look = defarray("lc rgb \"#1f5aa6\" lw 2", "lc rgb \"#c0392b\" lw 2 dt 2", "lc rgb \"#c0392b\" lw 2 dt 2")
+    strings P = array(0)
+    string t = toupper(m)
+    if instring(" root root_cauchy lbi quantile union ", sprintf(" %s ", m))
+        scalar np = ceil(b.N/30)
+        scalar isroot = m == "root" || m == "root_cauchy"
+        scalar k = m == "union" ? 7 : 1
+        string ti = sprintf("%s statistic (dot) and %d%% critical value (red)", \
+                    m == "lbi" ? "LBI" : (m == "quantile" ? "Quantile" : "Union"), 100*b.level)
+        if isroot
+            ti = sprintf("Root and %g%% interval (above 1: explosive)", 100*b.level)
+        endif
+        loop q=1..np
+            scalar i1 = (q-1)*30 + 1
+            scalar i2 = xmin(q*30, b.N)
+            scalar h = xmin(230+50*(i2-i1+1), 650)
+            string rf = exuber_rowfont(i2-i1+1, h, o.scale)
+            strings nm = b.names[i1:i2]
+            matrix r = R[i1:i2,]
+            if isroot
+                P = defarray(exuber_dots(nm, r[,1], r[,4], r[,5], {}, 1, ti, "root", rf))
+            else
+                P = defarray(exuber_dots(nm, r[,k], {}, {}, r[,k+1], NA, ti, "statistic", rf))
+            endif
+            string pt = sprintf("part%d", q)
+            exuber_show(P, exuber_dest(dest, pt, np > 1), "", 1, 1, 1000, h, o.scale, toupper(m) ~ "_" ~ pt)
+        endloop
+        return
+    endif
+    matrix x = b.x
+    matrix sel = exuber_which(b, "", o.series, ones(b.N,1))
+    scalar wide = sumc(sel) == 1 || o.separate
+    loop i=1..b.N
+        if !sel[i]
+            continue
+        endif
+        bundle s = b.S[i]
+        matrix p = s.path
+        scalar n = rows(p)
+        matrix k = seq(s.first, s.first+n-1)'
+        matrix M = p[,1] ~ s.bound[1]*ones(n,1)
+        strings nn = defarray("statistic", sprintf("%d%% critical value", 100*b.level))
+        if m == "cssq"
+            M ~= s.bound[2]*ones(n,1)
+            nn += "lower value"
+        elif m == "gcssq"
+            # upper path with its limit; the lower path mirrors it
+            M = p[,1] ~ s.bound[1]*ones(n,1) ~ s.bound[2]*ones(n,1) ~ p[,2]
+            nn = defarray("upper", "limits", " ", "lower")
+            look = defarray("lc rgb \"#1f5aa6\" lw 2", "lc rgb \"#c0392b\" lw 2 dt 2", "lc rgb \"#c0392b\" lw 2 dt 2", "lc rgb \"#2e8b57\" lw 2")
+        endif
+        P += exuber_panel(M ~ x[k], nn, look, exuber_esc(b.names[i]), exuber_tics(b, wide), 1, wide)
+    endloop
+    exuber_draw(P, dest, sprintf("%s test", t), o)
+end function
+
+function void exuber_plot_pair (const bundle b, string dest, const bundle o)
+    matrix x = b.x
+    strings P = array(0)
+    string ny = exuber_esc(b.yname)
+    string nx = exuber_esc(b.xname)
+    string tc = exuber_tics(b, 1)
+    strings look = defarray("lc rgb \"#222222\" lw 2", "lc rgb \"#1f5aa6\" lw 2 dt 2")
+    if b.method == "cobubble"
+        scalar n = rows(b.resid)
+        matrix k = seq(b.first, b.first+n-1)'
+        matrix yy = b.y1[k .- b.t0]
+        string fx = b.lag == 0 ? nx : sprintf("%s(t%+d)", nx, -b.lag)
+        strings nn = defarray(ny, "fit")
+        P += exuber_panel(yy ~ (yy - b.resid) ~ x[k], nn, look, sprintf("%s and its fit on %s", ny, fx), tc, 0, 1)
+        strings n2 = defarray("residual")
+        string t = sprintf("Residual: %s (p-value %.3f)", b.reject ? "not one shared bubble" : "consistent with a shared bubble", b.pval)
+        P += exuber_panel(b.resid ~ x[k], n2, look, t, tc ~ sprintf("unset key\n"), 1, 1)
+        exuber_show(P, dest, sprintf("Shared bubble in %s and %s?", ny, nx), 2, 1, 1200, 650, o.scale)
+    else
+        scalar T = rows(b.y1)
+        matrix k = seq(b.window+1, T)' .+ b.t0
+        strings nn = defarray(ny, nx)
+        P += exuber_panel(b.beta ~ b.beta_core ~ x[k], nn, look, sprintf("Rolling AR(1) coefficients, %d observations", b.window), tc, 0, 1)
+        matrix gx = x[b.t0+1] + b.grid .* (x[b.t0+T] - x[b.t0+1])
+        matrix keep = gx .>= x[k[1]]
+        strings n2 = defarray("coefficient")
+        P += exuber_panel(selifr(b.coef ~ gx, keep), n2, look, "Contagion coefficient", tc ~ sprintf("unset key\n"), 1, 1)
+        exuber_show(P, dest, sprintf("Contagion from %s to %s", nx, ny), 2, 1, 1200, 650, o.scale)
+    endif
+end function
+
+function void exuber_plot (const bundle b "result to plot",
+                        string dest[null] "file name, or display",
+                        bundle opts[null] "options")
+    bundle o = exuber_defaults("plot")
+    string fn = "exuber_plot"
+    if exists(opts)
+        o = exuber_options(opts, o, fn)
+    endif
+    exuber_choice(o, "what", defarray("auto", "series", "timeline", "heatmap", "roots", "panel", "null", "fit"), fn)
+    exuber_choice(o, "show", defarray("both", "series", "test"), fn)
+    exuber_choice(o, "shade", defarray("period", "excess", "none"), fn)
+    exuber_range(o, "scale", 0.8, 2, 0, fn)
+    exuber_need(b, "test single dates monitor pair", fn, "one of the exuber functions")
+    matrix pick = vec(o.series)
+    if rows(pick) > 0
+        if sumc(!ok(pick)) > 0 || minc(pick) < 0 || maxc(abs(pick-floor(pick))) > 0
+            funcerr "exuber_plot: series must be the number of a series, or several such as {1, 3}"
+        endif
+        # 0: all of them
+        pick = selifr(pick, pick .> 0)
+    endif
+    o.series = pick
+    string d = exuber_file(exists(dest) ? dest : "display")
+    if o.what == "fit"
+        scalar isroot = 0
+        if b.kind == "single"
+            isroot = b.method == "root" || b.method == "root_cauchy"
+        endif
+        if !isroot
+            funcerr "exuber_plot: what = fit is for exuber_test() with method = root"
+        endif
+        exuber_plot_fit(b, d, o)
+    elif b.kind == "test"
+        exuber_plot_test(b, d, o.what == "auto" ? "series" : o.what, o)
+    elif o.what != "auto" && o.what != "series"
+        funcerr "exuber_plot: this value of what is for results of exuber()"
+    elif b.kind == "monitor"
+        exuber_plot_monitor(b, d, o)
+    elif b.kind == "dates"
+        exuber_plot_dates(b, d, o)
+    elif b.kind == "single"
+        exuber_plot_single(b, d, o)
+    elif b.kind == "pair"
+        exuber_plot_pair(b, d, o)
+    endif
+end function

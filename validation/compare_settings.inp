@@ -1,0 +1,88 @@
+# Simulators with given shocks and the less common settings, against exuber in
+# R. The reference files were written by compare_settings.R.
+# Before running, set gretl's working directory to this folder (File, Working directory).
+set verbose off
+include exuber.gfn
+string DIR = "reference/"
+matrix RES = {0,0}
+function void chk (string what, matrix a, matrix ref, matrix *RES)
+    scalar d = NA
+    if rows(a) == rows(ref) && cols(a) == cols(ref)
+        d = maxc(maxr(abs(misszero(a) - misszero(ref)) ./ (1 + abs(misszero(ref)))))
+    endif
+    scalar bad = !ok(d) ? 1 : d > 1e-6
+    RES[1] += 1
+    RES[2] += bad
+    printf "%s %-46s %.1e\n", bad ? "**" : "  ", what, d
+end function
+
+# ---- simulators ----
+matrix E = mread(DIR ~ "set_shocks.mat")
+matrix R = mread(DIR ~ "set_sim.mat")
+scalar n = rows(R)
+matrix e = E[,1]
+matrix w = E[,2]
+chk("psy1", exuber_sim("psy1", n, _(shocks = e)), R[,1], &RES)
+chk("psy1 with level shifts", exuber_sim("psy1", n, _(start = 40, end = 70, c = 1.3, alpha = 0.7, shocks = e, \
+    shift_dates = {30, 55}, shift_sizes = {40, -60})), R[,2], &RES)
+chk("psy1 with a random root", exuber_sim("psy1", n, _(shocks = e, coef_noise = w, coef_a = 4)), R[,3], &RES)
+chk("psy1 with both", exuber_sim("psy1", n, _(start = 1, end = 60, c = 0.03, alpha = 0, shocks = e, \
+    coef_noise = w, coef_a = 0.5, shift_dates = 2, shift_sizes = 9)), R[,4], &RES)
+chk("ps1", exuber_sim("ps1", n, _(shocks = e)), R[,5], &RES)
+chk("ps1 with other settings", exuber_sim("ps1", n, _(start = 30, end = 70, recover = 80, c1 = 2, c2 = 0.5, \
+    eta = 0.7, beta = 0.3, shocks = e)), R[,6], &RES)
+
+# ---- settings of the tests ----
+matrix X = mread(DIR ~ "set_X.mat")
+nulldata 100 --preserve
+setobs 1 1 --time-series
+list Y = null
+loop i=1..5
+    series x$i = X[,i]
+    Y += x$i
+endloop
+bundle b = exuber_test(Y, _(method = "quantile", tau_grid = {0.3, 0.45, 0.7}, draws = 19, verbose = 0))
+R = mread(DIR ~ "set_quantile.mat")
+chk("quantile test, grid of tau", b.results[,{1,4,5}], R, &RES)
+b = exuber_monitor(Y, _(method = "cusum", train = 0.4, b_alpha = 3, verbose = 0))
+matrix S = {}
+matrix B = {}
+matrix R1 = mread(DIR ~ "set_cusum.mat")
+matrix R2 = mread(DIR ~ "set_cusumb.mat")
+loop i=1..5
+    S ~= b.S[i].stat
+    B ~= b.S[i].bound
+endloop
+scalar k = rows(S) - rows(R1)
+chk("CUSUM monitoring, statistic", S[k+1:rows(S),], R1, &RES)
+chk("CUSUM monitoring, boundary with b_alpha = 3", B[k+1:rows(B),], R2, &RES)
+R = mread(DIR ~ "set_contagion.mat")
+b = exuber_pair(x1, x2, _(method = "contagion", delay = 1, bandwidth = 0.15, r_grid = R[,1], verbose = 0))
+chk("contagion, own grid", b.coef, R[,2], &RES)
+b = exuber(Y, _(test = "common", draws = 19, verbose = 0))
+R = mread(DIR ~ "set_common.mat")
+chk("all principal components, up to sign", abs(b.components), abs(R), &RES)
+R = mread(DIR ~ "set_loadings.mat")
+chk("their shares of the variance", b.shares, R[,6], &RES)
+
+# ---- dates at another level ----
+b = exuber(Y, _(draws = 19, level = 0.9, verbose = 0))
+R = mread(DIR ~ "set_cv.mat")
+matrix D = {}
+bundles Q = b.S
+loop i=1..5
+    bundle s = b.S[i]
+    s.bsadf_cv = R
+    s.cv = mread(DIR ~ "set_cvs.mat")'
+    Q[i] = s
+endloop
+b.S = Q
+b = exuber_redate(b, _(level = 0.9, verbose = 0))
+loop i=1..5
+    matrix P = b.S[i].episodes
+    if rows(P) > 0
+        D |= i*ones(rows(P),1) ~ P[,1:4]
+    endif
+endloop
+chk("dates with given critical values", D, mread(DIR ~ "set_dates.mat"), &RES)
+printf "%d comparisons, %d outside 1e-6\n", RES[1], RES[2]

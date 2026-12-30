@@ -1,0 +1,517 @@
+# ---------------------------------------------------------------------
+# 7. Full-sample tests
+# ---------------------------------------------------------------------
+
+function matrix exuber_kn_table (string stat)
+    # Kurozumi and Nishi (2025), Table I: 10%, 5%, 1% critical values
+    if stat == "ssu"
+        return {2.90, 3.30, 4.20}
+    elif stat == "gssu"
+        return {4.83, 5.37, 6.81}
+    elif stat == "ur"
+        return {1.16, 1.13, 1.09}
+    elif stat == "gur"
+        return {1.11, 1.10, 1.08}
+    elif stat == "cs"
+        return {1.62, 1.93, 2.57}
+    elif stat == "gcs"
+        return {1.90, 2.20, 2.78}
+    elif stat == "cssq"
+        return {1.19, 1.32, 1.59; -1.21, -1.34, -1.60}
+    endif
+    return {1.60, 1.72, 1.98; -1.62, -1.72, -1.97}
+end function
+
+function matrix exuber_ssu_path (const matrix y, int minw, bool gen)
+    # Stochastic-root statistic of Kurozumi and Nishi (2025), from
+    # cumulated sums; gen = 1 also takes the sup over window starts
+    scalar n = rows(y) - 1
+    matrix x = y[1:n]
+    matrix d = y[2:n+1] - x
+    matrix C = x ~ x.^2 ~ x.^3 ~ x.^4 ~ d ~ d.^2 ~ d.^3 ~ d.^4
+    C ~= (d .* x) ~ (d.^2 .* x.^2) ~ (d .* x.^2) ~ (x .* d.^2)
+    C = zeros(1,12) | cum(C)
+    matrix ret = zeros(n-minw+1,1)
+    loop h=minw..n
+        scalar nl = gen ? h - minw + 1 : 1
+        matrix S = C[h+1,] .- C[1:nl,]
+        matrix L = h - (seq(0,nl-1)')
+        matrix dl = (L.*S[,9] - S[,1].*S[,5]) ./ (L.*S[,2] - S[,1].^2)
+        matrix m1 = (S[,5] - dl.*S[,1]) ./ L
+        matrix v1 = (S[,6] - m1 .*S[,5] - dl.*S[,9]) ./ (L.-2)
+        matrix om = (L.*S[,10] - S[,2].*S[,6]) ./ (L.*S[,4] - S[,2].^2)
+        matrix m2 = (S[,6] - om.*S[,2]) ./ L
+        matrix v2 = (S[,8] - m2 .*S[,6] - om.*S[,10]) ./ (L.-2)
+        matrix q = S[,4] - S[,2].^2 ./ L
+        matrix tom = om ./ sqrt(v2 ./ q)
+        matrix eh = S[,7] - m2 .*S[,5] - om.*S[,11] - m1 .*S[,6]
+        eh += L.*m1 .*m2 + m1 .*om.*S[,2] - dl.*S[,12]
+        eh += dl.*m2 .*S[,1] + dl.*om.*S[,3]
+        matrix psi = eh ./ (L.-2) ./ sqrt(v1 .*v2)
+        matrix cor = (psi ./ sqrt(v1)) .* (S[,11] - S[,2].*S[,5]./L) ./ sqrt(q)
+        ret[h-minw+1] = maxc((tom - cor) ./ sqrt(1 - psi.^2), 1)
+    endloop
+    return ret
+end function
+
+function matrix exuber_cusum_path (const matrix y, string kind)
+    # columns: path for the sup, path for the inf (two-sided versions)
+    scalar T = rows(y)
+    matrix d = y[2:T] - y[1:T-1]
+    scalar n = T - 1
+    matrix p = {}
+    if kind == "cs" || kind == "gcs"
+        p = 0 | cum(d) ./ sqrt(sumc(d.^2))
+    else
+        matrix d2 = d.^2
+        scalar s = sqrt((meanc(d2.^2) - meanc(d2)^2) * n)
+        p = 0 | (cum(d2) - seq(1,n)' ./ n .* sumc(d2)) ./ s
+    endif
+    if kind == "cs"
+        return p[2:T]
+    elif kind == "cssq"
+        return p[2:T] ~ p[2:T]
+    endif
+    matrix up = zeros(n,1)
+    matrix dn = zeros(n,1)
+    scalar lo = 0
+    scalar hi = 0
+    loop i=1..n
+        up[i] = p[i+1] - lo
+        dn[i] = p[i+1] - hi
+        lo = xmin(lo, p[i+1])
+        hi = xmax(hi, p[i+1])
+    endloop
+    return kind == "gcs" ? up : up ~ dn
+end function
+
+function matrix exuber_rq1 (const matrix y, const matrix x, scalar tau)
+    # exact quantile regression of y on a constant and x: the fitted line
+    # turns around one data point until no slope lowers the check loss.
+    # Missing if x does not vary.
+    scalar n = rows(y)
+    if maxc(x) == minc(x)
+        return {NA, NA}
+    endif
+    matrix b = mols(y, ones(n,1) ~ x)
+    matrix u = y - b[1] - b[2].*x
+    scalar piv = iminc(abs(u .- exuber_quant(u, {tau})))
+    matrix best = {0, 0, $huge}
+    loop it=1..200
+        matrix dx = x .- x[piv]
+        matrix k = selifr(seq(1,n)', dx .!= 0)
+        matrix s = (y[k] .- y[piv]) ./ dx[k]
+        matrix w = abs(dx[k])
+        matrix a = (dx[k] .> 0) .* tau + (dx[k] .< 0) .* (1-tau)
+        matrix M = msortby(s ~ w ~ (w.*a) ~ k, 1)
+        # the point itself adds a kink that does not move the solution
+        scalar tgt = sumc(M[,3])
+        matrix cw = cum(M[,2])
+        scalar j = 1 + sumc(cw .< tgt - 1e-12*tgt)
+        j = xmin(j, rows(M))
+        scalar sl = M[j,1]
+        scalar ic = y[piv] - sl*x[piv]
+        u = y - ic - sl.*x
+        scalar loss = sumc(u .* (tau - (u .< 0)))
+        if loss >= best[3] - 1e-13*abs(best[3])
+            if loss < best[3]
+                best = {ic, sl, loss}
+            endif
+            break
+        endif
+        best = {ic, sl, loss}
+        piv = M[j,4]
+    endloop
+    return best[1:2]
+end function
+
+function scalar exuber_dens_at (const matrix u, scalar tau)
+    # Gaussian kernel density of u at its tau-quantile, rule-of-thumb width
+    scalar n = rows(u)
+    matrix q = exuber_quant(u, {0.25, 0.75, tau})
+    scalar sd = sdc(u, n-1)
+    scalar iqr = q[2] - q[1]
+    scalar hi = iqr > 0 ? xmin(sd, iqr/1.34) : sd
+    scalar h = hi > 0 ? 0.9*hi*n^(-0.2) : 1
+    return meanc(exp(-0.5*((q[3] .- u)./h).^2)) / sqrt(2*$pi) / h
+end function
+
+function scalar exuber_qstat (const matrix y, scalar tau)
+    # quantile-regression t-ratio of Wu, Shi and Wu (2025) on one window
+    scalar T = rows(y)
+    matrix x = y[1:T-1]
+    matrix b = exuber_rq1(y[2:T], x, tau)
+    scalar f = exuber_dens_at(y[2:T] - x, tau)
+    return f / sqrt(tau*(1-tau)) * sqrt(sumc((x .- meanc(x)).^2)) * (b[2] - 1)
+end function
+
+function scalar exuber_qdelta (const matrix y, scalar tau)
+    scalar T = rows(y)
+    matrix d = y[2:T] - y[1:T-1]
+    matrix psi = tau - (d .< exuber_quant(d, {tau}))
+    if maxc(psi) == minc(psi)
+        return NA               # too many equal differences
+    endif
+    return xmax(xmin(mcorr(d ~ psi)[1,2], 1), -1)
+end function
+
+function matrix exuber_kpss (const matrix y, const matrix X, matrix *u)
+    # KPSS-type statistic of the residuals and their variance
+    scalar n = rows(y)
+    exuber_ols(y, X, &u)
+    scalar s2 = meanc(u.^2)
+    return {sumc(cum(u).^2) / (s2 * n^2), s2}
+end function
+
+function matrix exuber_root (const matrix y, scalar level, string type)
+    # rho, se, t, lower, upper, doubling time, its lower and upper limits
+    scalar T = rows(y)
+    matrix x = y[1:T-1]
+    matrix d = y[2:T] - x
+    scalar n = T - 1
+    scalar sxx = sumc(x.^2)
+    scalar b = sumc(x.*d) / sxx
+    scalar se = sqrt(sumc((d - b.*x).^2) / (n-1) / sxx)
+    scalar rho = 1 + b
+    scalar hw
+    if type == "cauchy"
+        # valid for an explosive root only
+        hw = rho > 1 ? tan($pi*(level + (1-level)/2 - 0.5)) * (rho^2 - 1) / rho^n : NA
+    else
+        hw = invcdf(z, 1 - (1-level)/2) * se
+    endif
+    scalar lo = rho - hw
+    scalar up = rho + hw
+    scalar dt = rho > 1 ? log(2)/log(rho) : NA
+    scalar dl = ok(up) && up > 1 ? log(2)/log(up) : NA
+    scalar du = ok(lo) && lo > 1 ? log(2)/log(lo) : NA
+    return {rho, se, b/se, lo, up, dt, dl, du}
+end function
+
+# ---------------------------------------------------------------------
+# 8. Dating by least squares
+# ---------------------------------------------------------------------
+
+function matrix exuber_seg_sums (const matrix y)
+    # cumulated sums for the regressions of the difference on a constant
+    # and the lagged level: x, x^2, z, z^2, xz
+    scalar n = rows(y) - 1
+    matrix x = y[1:n]
+    matrix z = y[2:n+1] - x
+    x = x .- y[1]            # the fits have a constant: only precision changes
+    return zeros(1,5) | cum(x ~ x.^2 ~ z ~ z.^2 ~ x.*z)
+end function
+
+function matrix exuber_seg_ssr (const matrix C, const matrix lo, const matrix hi, bool fit)
+    # sum of squares of the segments (lo, hi]; fit = 1: constant and slope,
+    # fit = 0: random walk
+    matrix D = C[hi+1,] .- C[lo+1,]
+    if !fit
+        return D[,4]
+    endif
+    matrix n = hi .- lo
+    # a flat stretch has no slope to estimate: constant only
+    matrix den = n.*D[,2] - D[,1].^2
+    matrix good = den .> 1e-12 * (n.*D[,2])
+    den = good ? den : 1
+    matrix b = good .* (n.*D[,5] - D[,1].*D[,3]) ./ den
+    matrix a = (D[,3] - b.*D[,1]) ./ n
+    return D[,4] - a.*D[,3] - b.*D[,5]
+end function
+
+function matrix exuber_hls_side (const matrix y, const matrix C, int kmin, bool left, bool fit, bool more)
+    # For every peak date t2: best sum of squares on one side of it.
+    # left:  random walk to t1, then explosive to t2, with y(t2) > y(t1)
+    # right: nothing fitted; one collapse regime to the end (fit); or a
+    #        collapse to t3 and a random walk after it (more)
+    # columns: sum of squares, date of the inner break
+    scalar n = rows(y) - 1
+    matrix ret = ones(n,1) .* {$huge, 0}
+    if left
+        loop t2=2*kmin..n
+            matrix t1 = seq(kmin, t2-kmin)'
+            t1 = selifr(t1, y[t2+1] .> y[t1+1])
+            if rows(t1) > 0
+                matrix s = exuber_seg_ssr(C, {0}, t1, 0) + exuber_seg_ssr(C, t1, {t2}, 1)
+                scalar j = iminc(s)
+                ret[t2,] = {s[j], t1[j]}
+            endif
+        endloop
+    elif more
+        loop t2=1..n-2*kmin
+            matrix t3 = seq(t2+kmin, n-kmin)'
+            t3 = selifr(t3, y[t2+1] .> y[t3+1])
+            if rows(t3) > 0
+                matrix s = exuber_seg_ssr(C, {t2}, t3, 1) + exuber_seg_ssr(C, t3, {n}, 0)
+                scalar j = iminc(s)
+                ret[t2,] = {s[j], t3[j]}
+            endif
+        endloop
+    else
+        loop t2=1..n-kmin
+            if !fit || y[t2+1] > y[n+1]
+                ret[t2,] = {exuber_seg_ssr(C, {t2}, {n}, fit)[1], 0}
+            endif
+        endloop
+    endif
+    return ret
+end function
+
+function matrix exuber_hls (const matrix y, scalar trim, const matrix allowed)
+    # Harvey, Leybourne and Sollis (2017): four regime structures, joint
+    # least squares within each, BIC across them.
+    # Returns model, t1, t2, t3, then the four BICs; model 0 if no structure
+    # is possible, as in a series that only falls. The search splits at the
+    # peak, so its cost grows with T^2 instead of T^3.
+    scalar T = rows(y)
+    scalar n = T - 1
+    matrix C = exuber_seg_sums(y)
+    scalar kmin = xmax(2, ceil(trim*n))
+    matrix L = exuber_hls_side(y, C, kmin, 1, 0, 0)
+    matrix brk = zeros(4,3)
+    matrix bic = $huge * ones(1,4)
+    matrix df = {3, 4, 6, 7}
+    loop m=1..4
+        if !allowed[m]
+            continue
+        endif
+        scalar ssr = $huge
+        if m == 1
+            matrix t1 = n-kmin >= kmin ? seq(kmin, n-kmin)' : {}
+            t1 = rows(t1) > 0 ? selifr(t1, y[T] .> y[t1+1]) : {}
+            if rows(t1) > 0
+                matrix s = exuber_seg_ssr(C, {0}, t1, 0) + exuber_seg_ssr(C, t1, {n}, 1)
+                scalar j = iminc(s)
+                ssr = s[j]
+                brk[1,1] = t1[j]
+            endif
+        else
+            matrix Q = exuber_hls_side(y, C, kmin, 0, m == 3, m == 4)
+            matrix s = L[,1] + Q[,1]
+            scalar j = iminc(s)
+            if s[j] < $huge/2
+                ssr = s[j]
+                brk[m,] = L[j,2] ~ j ~ Q[j,2]
+            endif
+        endif
+        if ssr < $huge/2
+            # an exact fit would have no logarithm
+            bic[m] = T*log(xmax(ssr, 1e-14*C[n+1,4])/T) + df[m]*log(T)
+        endif
+    endloop
+    if minr(bic) >= $huge/2
+        return {0, 0, 0, 0} ~ bic
+    endif
+    scalar best = iminr(bic)
+    return best ~ brk[best,] ~ bic
+end function
+
+function matrix exuber_knp (const matrix y, int breaks, scalar trim, bool drop1)
+    # Kejriwal, Nguyen and Perron (2025): unit-root and explosive regimes
+    # alternate; the first squared residual after a collapse is left out
+    # (drop1), which removes the bias of plain least squares. Exact dynamic
+    # programme. Returns the break dates.
+    scalar n = rows(y) - 1
+    matrix C = exuber_seg_sums(y)
+    scalar kmin = xmax(2, ceil(trim*n))
+    scalar R = breaks + 1
+    if R*kmin > n
+        return {}
+    endif
+    matrix V = $huge * ones(R,n)
+    matrix A = zeros(R,n)
+    matrix hi = seq(kmin,n)'
+    V[1,kmin:n] = exuber_seg_ssr(C, {0}, hi, 0)'
+    loop j=2..R
+        scalar h0 = j == R ? n : j*kmin
+        scalar h1 = j == R ? n : n - (R-j)*kmin
+        loop h=h0..h1
+            matrix lo = seq((j-1)*kmin, h-kmin)'
+            matrix s = V[j-1,lo]' + exuber_seg_ssr(C, lo, {h}, j % 2 == 0)
+            if drop1 && j % 2 == 1
+                s = s - (C[lo+2,4] - C[lo+1,4])
+            endif
+            scalar k = iminc(s)
+            V[j,h] = s[k]
+            A[j,h] = lo[k]
+        endloop
+    endloop
+    matrix tau = zeros(breaks,1)
+    scalar h = n
+    loop j=2..R
+        scalar r = R - j + 2
+        h = A[r,h]
+        tau[r-1] = h
+    endloop
+    return tau
+end function
+
+function scalar exuber_knp_root (const matrix y, int t1, int t2)
+    matrix C = exuber_seg_sums(y)
+    matrix D = C[t2+1,] - C[t1+1,]
+    scalar n = t2 - t1
+    return 1 + (n*D[5] - D[1]*D[3]) / (n*D[2] - D[1]^2)
+end function
+
+function scalar exuber_split (const matrix y, scalar trim, const matrix w)
+    # one break between two AR(1) regressions without a constant
+    scalar n = rows(y) - 1
+    matrix x = y[1:n]
+    matrix z = y[2:n+1]
+    matrix C = zeros(1,3) | cum((w.*x.^2) ~ (w.*x.*z) ~ (w.*z.^2))
+    scalar k0 = xmax(2, ceil(trim*n))
+    if k0 >= n - k0
+        return NA
+    endif
+    matrix k = seq(k0, n-k0)'
+    matrix L = C[k+1,]
+    matrix R = C[n+1,] .- L
+    # a side that is zero throughout has no slope to estimate
+    matrix s1 = L[,3] - L[,2].^2 ./ (L[,1] + (L[,1] .= 0))
+    matrix s2 = R[,3] - R[,2].^2 ./ (R[,1] + (R[,1] .= 0))
+    return k[iminc(s1 + s2)]
+end function
+
+function matrix exuber_pdc_fit (const matrix y, int regimes, scalar trim, const matrix w)
+    scalar n = rows(y) - 1
+    scalar b2 = exuber_split(y, trim, w)
+    if !ok(b2) || b2 < 6
+        return {NA, NA, NA}
+    endif
+    scalar b1 = exuber_split(y[1:b2], trim, w[1:b2-1])
+    scalar b3 = NA
+    if regimes == 4 && n - b2 >= 5
+        b3 = b2 + exuber_split(y[b2+1:n+1], trim, w[b2+1:n])
+    endif
+    return {b1, b2, b3}
+end function
+
+function matrix exuber_pdc (const matrix y, int regimes, scalar trim, bool weighted, string kernel, scalar h)
+    # Pang, Du and Chong (2021); with wls the volatility correction of
+    # Kurozumi and Skrobotov (2023)
+    scalar n = rows(y) - 1
+    matrix b = exuber_pdc_fit(y, regimes, trim, ones(n,1))
+    if weighted && ok(b[1]) && ok(b[2])
+        matrix cut = 0 | selifr(b', ok(b')) | n
+        matrix u = zeros(n,1)
+        loop i=1..rows(cut)-1
+            scalar s = cut[i] + 1
+            scalar e = cut[i+1]
+            matrix x = y[s:e]
+            matrix z = y[s+1:e+1]
+            scalar xx = x'x
+            u[s:e] = z - (xx > 0 ? x'z / xx : 0) .* x
+        endloop
+        matrix v = exuber_spotvol(u, kernel == "" ? "gaussian" : kernel, h)
+        scalar low = 1e-10 * meanc(v)
+        v = (v .> low) ? v : (low > 0 ? low : 1)
+        b = exuber_pdc_fit(y, regimes, trim, 1 ./ v)
+    endif
+    return b
+end function
+
+function matrix exuber_hlw (const matrix y, const matrix epis, scalar trim, int gap)
+    # Harvey, Leybourne and Whitehouse (2020): the episodes found by the
+    # recursive test split the sample, each part is then dated by exuber_hls.
+    # Returns one row per bubble: model, origination, collapse, recovery.
+    matrix ret = {}
+    if rows(epis) == 0
+        return ret
+    endif
+    scalar T = rows(y)
+    matrix S = {epis[1,1], epis[1,6] ? T+1 : epis[1,3]}
+    loop i=2..rows(epis)
+        scalar s = epis[i,1]
+        scalar e = epis[i,6] ? T+1 : epis[i,3]
+        scalar k = rows(S)
+        scalar near = s - S[k,2] <= gap && gap > 0
+        if near && S[k,2] - S[k,1] >= log(T) && e - s >= log(T)
+            S[k,2] = e
+        else
+            S |= {s, e}
+        endif
+    endloop
+    scalar nb = rows(S)
+    scalar s0 = 0
+    loop i=1..nb
+        scalar e = T
+        if i < nb
+            # 0-based cut half way between two episodes
+            e = (S[i,2]-1) + floor((S[i+1,1] - S[i,2])/2)
+        endif
+        if s0 >= e || e - s0 < 12
+            continue
+        endif
+        matrix f = exuber_hls(y[s0+1:e], trim, i < nb ? {0,1,0,1} : {1,1,1,1})
+        if f[1] == 0
+            s0 = e
+            continue
+        endif
+        matrix row = f[1] ~ (s0 + f[2] + 1) ~ NA ~ NA
+        if f[1] > 1
+            row[3] = s0 + f[3] + 1
+        endif
+        if f[1] == 4
+            row[4] = s0 + f[4] + 1
+        endif
+        ret |= row
+        if i < nb
+            s0 += f[1] == 2 ? f[3] : f[4]
+        endif
+    endloop
+    return ret
+end function
+
+function bundle exuber_recovery (const matrix y, int minw, int lag, int draws, scalar level,
+                              int mindur, bool show)
+    # Phillips and Shi (2018): the recursive test on the reversed series.
+    # The first crossing dates the recovery, its end dates the crisis.
+    bundle r
+    scalar T = rows(y)
+    scalar m = minw > 0 ? minw : exuber_minwin(T)
+    scalar P = T - m - lag
+    matrix ba = {}
+    matrix bs = exuber_path_adf_exact(mreverse(y), m, lag, &ba)
+    matrix BA = zeros(P,draws)
+    matrix g = zeros(draws,1)
+    loop b=1..draws
+        matrix x = {}
+        matrix z = exuber_path_adf(mreverse(cum(mnormal(T,1))), m, lag, &x)
+        BA[,b] = x
+        g[b] = maxc(z)
+        if show
+            exuber_progress(b, draws)
+        endif
+    endloop
+    loop i=2..P
+        matrix up = BA[i-1,]
+        BA[i,] = (BA[i,] .> up) ? BA[i,] : up
+    endloop
+    matrix cv = exuber_quant(BA', {level})'
+    r.gsadf = maxc(bs, 1)
+    r.gsadf_cv = exuber_quant(g, {level})
+    r.pval = meanc(g .> r.gsadf)
+    r.bsadf = bs
+    r.bsadf_cv = cv
+    r.crisis = NA
+    r.recovery = NA
+    r.detected = 0
+    r.censored = 0
+    if r.gsadf > r.gsadf_cv
+        matrix R = exuber_runs(bs .> cv)
+        loop i=1..rows(R)
+            if R[i,2] - R[i,1] >= xmax(mindur,1)
+                r.detected = 1
+                # position p in the reversed series is T + 1 - p
+                r.recovery = T + 1 - (R[i,1] + m + lag)
+                if R[i,2] > P
+                    r.censored = 1
+                else
+                    r.crisis = T + 1 - xmin(R[i,2] + m + lag, T)
+                endif
+                break
+            endif
+        endloop
+    endif
+    return r
+end function

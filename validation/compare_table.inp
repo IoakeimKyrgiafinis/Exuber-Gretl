@@ -1,0 +1,19 @@
+# The ready-made critical values against the table of exuber, for lags 0 to 4
+# and nine sample sizes. reference/table_R.mat holds lag, observations and the
+# 90, 95 and 99% values of ADF, SADF and GSADF from the authors' repository
+# exubercrit (2000 random walks, ours 5000). They differ by simulation noise.
+# Before running, set gretl's working directory to this folder (File, Working directory).
+set verbose off
+include exuber.gfn
+matrix R = mread("reference/table_R.mat")
+matrix D = {}
+printf "lag     n   SADF 95%%   (R)     GSADF 95%%   (R)\n"
+loop i=1..rows(R)
+    bundle c = exuber_critical(R[i,2], _(crit = "table", lags = R[i,1], verbose = 0))
+    D |= abs(vec(c.stat')' - R[i,3:11])
+    printf "%3d %5d %9.3f %7.3f %11.3f %7.3f\n", R[i,1], R[i,2], c.stat[2,2], R[i,7], c.stat[3,2], R[i,10]
+endloop
+matrix M = meanc(D)
+printf "mean absolute difference at 90, 95, 99%%\n"
+printf "  ADF   %6.3f %6.3f %6.3f\n  SADF  %6.3f %6.3f %6.3f\n  GSADF %6.3f %6.3f %6.3f\n", \
+       M[1], M[2], M[3], M[4], M[5], M[6], M[7], M[8], M[9]

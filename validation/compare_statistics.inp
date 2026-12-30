@@ -1,0 +1,227 @@
+# The four rows marked ** are the contagion bandwidth, which each program finds
+# by its own numerical search; they agree to about 1e-5.
+# Compares every test, dating and monitoring statistic of this package with
+# exuber in R. The reference files in the folder "reference" were written by
+# compare_with_exuber.R. The functions compared here are internal, so the
+# script reads the source files instead of the installed package.
+# Before running, set gretl's working directory to this folder (File, Working directory).
+set verbose off
+include ../source/exuber.inp
+string DIR = "reference/"
+matrix RES = {0,0}
+function void chk (string what, matrix a, matrix ref, matrix *RES)
+    scalar bad = 1
+    scalar d = NA
+    if rows(a) == rows(ref) && cols(a) == cols(ref)
+        matrix m1 = !ok(a)
+        matrix m2 = !ok(ref)
+        d = maxc(maxr(abs(misszero(a) - misszero(ref)) ./ (1 + abs(misszero(ref)))))
+        bad = sumc(sumr(m1 .!= m2)) > 0 || d > 1e-6
+    endif
+    RES[1] += 1
+    RES[2] += bad
+    if bad
+        printf "  ** %-16s %d x %d vs %d x %d  diff %g  na-mismatch %d\n", what, rows(a), cols(a), rows(ref), cols(ref), d, sumc(sumr(!ok(a))) - sumc(sumr(!ok(ref)))
+    else
+        printf "     %-16s %.1e\n", what, d
+    endif
+end function
+function matrix rd (string DIR, string f, string nm)
+    return mread(sprintf("%s%s_%s.mat", DIR, f, nm))
+end function
+loop foreach s A B
+    matrix X = mread(sprintf("%sX_$s.mat", DIR))
+    scalar N = cols(X)
+    scalar T = rows(X)
+    printf "data set $s: %d x %d\n", T, N
+    loop foreach t psy0 psy1 psy3 tt kp sbz sign signdm
+        string tn = "$t"
+        string test = substr(tn,1,3) == "psy" ? "psy" : tn == "tt" ? "time" : tn == "kp" ? "kernel" : tn
+        scalar L = test == "psy" ? atof(substr(tn,4,4)) : 0
+        matrix st = {}
+        matrix bs = {}
+        matrix ba = {}
+        loop j=1..N
+            bundle zr = exuber_path(X[,j], test, 0, L, "", 0)
+            st |= zr.adf ~ zr.sadf ~ zr.gsadf
+            bs ~= zr.bsadf
+            ba ~= zr.badf
+        endloop
+        chk(tn, st, rd(DIR, tn, "$s"), &RES)
+        string bn = test == "psy" ? sprintf("psybs%d", L) : tn ~ "bs"
+        chk(bn, bs, rd(DIR, bn, "$s"), &RES)
+        if test == "psy"
+            chk(sprintf("psyba%d", L), ba, rd(DIR, sprintf("psyba%d", L), "$s"), &RES)
+        elif test == "time"
+            chk("ttba", ba, rd(DIR, "ttba", "$s"), &RES)
+        endif
+    endloop
+    matrix l1 = {}
+    matrix sh = {}
+    matrix ba = {}
+    matrix bs = exuber_path_adf(exuber_pc(X, &l1, &sh)[,1], exuber_minwin(T), 0, &ba)
+    chk("common", ba[rows(ba)] ~ maxc(ba) ~ maxc(bs), rd(DIR, "common", "$s"), &RES)
+    matrix q = {}
+    loop j=1..N
+        matrix y = X[,j]
+        matrix d = y[2:T]-y[1:T-1]
+        matrix tg = 0.2 + 0.05*seq(0,12)'
+        matrix ob = tg
+        loop i=1..13
+            ob[i] = tg[i]*(1-tg[i])/exuber_dens_at(d, tg[i])^2
+        endloop
+        scalar tau = tg[iminc(ob)]
+        q |= exuber_qstat(y, tau) ~ tau ~ exuber_qdelta(y, tau)
+    endloop
+    chk("qtest", q, rd(DIR, "qtest", "$s"), &RES)
+    matrix a = {}
+    matrix b = {}
+    loop j=1..N
+        a ~= exuber_ssu_path(X[,j], exuber_minwin(T), 0)
+        b ~= exuber_ssu_path(X[,j], floor(T*(-0.004+2.24/sqrt(T))), 1)
+    endloop
+    chk("ssu", a, rd(DIR, "ssu", "$s"), &RES)
+    chk("gssu", b, rd(DIR, "gssu", "$s"), &RES)
+    loop foreach t cs gcs cssq gcssq
+        a = {}
+        loop j=1..N
+            matrix p = exuber_cusum_path(X[,j], "$t")
+            a |= maxc(p[,1]) ~ (cols(p) > 1 ? minc(p[,2]) : NA)
+        endloop
+        chk("$t", a, rd(DIR, "$t", "$s"), &RES)
+    endloop
+    a = {}
+    loop j=1..N
+        matrix f = exuber_hls(X[,j], 0.05, {1,1,1,1})
+        a |= f[1] ~ (f[2]+1) ~ (f[3] > 0 ? f[3]+1 : NA) ~ (f[4] > 0 ? f[4]+1 : NA) ~ f[5:8]
+    endloop
+    chk("hls", a, rd(DIR, "hls", "$s"), &RES)
+    loop k=3..4
+        loop foreach t ols wls
+            a = {}
+            loop j=1..N
+                a |= exuber_pdc(X[,j], k, 0.05, "$t" == "wls", "", 0)
+            endloop
+            chk(sprintf("pdc%d$t", k), a, rd(DIR, sprintf("pdc%d$t", k), "$s"), &RES)
+        endloop
+    endloop
+    loop foreach t TRUE FALSE
+        a = {}
+        loop j=1..N
+            matrix f = exuber_knp(X[,j], 2, 0.05, "$t" == "TRUE")
+            a |= (f[1]+1) ~ (f[2]+1) ~ exuber_knp_root(X[,j], f[1], f[2])
+        endloop
+        chk("knp2$t", a, rd(DIR, "knp2$t", "$s"), &RES)
+    endloop
+    loop foreach m 1 3 4
+        a = {}
+        loop j=1..N
+            matrix f = exuber_knp(X[,j], $m, 0.05, 1) | (T-1)
+            loop i=1..ceil($m/2)
+                a |= (f[2*i-1]+1) ~ (2*i <= $m ? f[2*i]+1 : NA) ~ exuber_knp_root(X[,j], f[2*i-1], f[2*i])
+            endloop
+        endloop
+        chk("knp$m", a, rd(DIR, "knp$m", "$s"), &RES)
+    endloop
+    bundle o = _(method = "kurozumi", train = 0.3, window = 20, lags = 1, s0 = 0, draws = 20, level = 0.95, tau = 0.6, boundary = "asymptotic", smooth = 20, kernel = "", cbar = 0, b_alpha = 4.6, lag_select = "fixed")
+    loop foreach m kurozumi fluc
+        loop foreach r 0.3 0.5
+            o.method = "$m"
+            o.train = $r
+            a = {}
+            loop j=1..N
+                bundle z = exuber_mon_one(X[,j], "", o, 2, 0)
+                a |= z.alarm ~ z.bvalue
+            endloop
+            chk("mon$m$r", a, rd(DIR, "mon$m$r", "$s"), &RES)
+        endloop
+    endloop
+    o.method = "kurozumi"
+    o.train = 0.4
+    loop foreach r 0.4 0.8
+        o.s0 = $r
+        a = {}
+        b = {}
+        matrix c = {}
+        loop j=1..N
+            bundle z = exuber_mon_one(X[,j], "", o, 2, 0)
+            a ~= z.stat
+            b |= z.alarm
+            c = z.bound
+        endloop
+        chk("mongs$r", a, rd(DIR, "mongs$r", "$s"), &RES)
+        chk("mongsal$r", b, rd(DIR, "mongsal$r", "$s"), &RES)
+        chk("mongsb$r", c, rd(DIR, "mongsb$r", "$s"), &RES)
+    endloop
+    o.train = 0.3
+    loop foreach t standard kernel
+        loop foreach v asymptotic finite
+            o.method = "$t" == "kernel" ? "cusumv" : "cusum"
+            o.boundary = "$v"
+            a = {}
+            b = {}
+            matrix c = {}
+            loop j=1..N
+                bundle z = exuber_mon_one(X[,j], "", o, 2, 0)
+                a ~= z.stat
+                b |= z.alarm
+                c ~= z.bound
+            endloop
+            chk("cu$t$v", a, rd(DIR, "cu$t$v", "$s"), &RES)
+            chk("cual$t$v", b, rd(DIR, "cual$t$v", "$s"), &RES)
+            chk("cub$t$v", c, rd(DIR, "cub$t$v", "$s"), &RES)
+        endloop
+    endloop
+    o.method = "lbi"
+    loop foreach v 0 2
+        o.cbar = $v
+        a = {}
+        b = {}
+        loop j=1..N
+            bundle z = exuber_mon_one(X[,j], "", o, 2, 0)
+            a ~= z.stat
+            b |= z.alarm
+        endloop
+        chk("ml$v", a, rd(DIR, "ml$v", "$s"), &RES)
+        chk("mlal$v", b, rd(DIR, "mlal$v", "$s"), &RES)
+    endloop
+    o.method = "qpwy"
+    o.boundary = "asymptotic"
+    o.window = 0
+    a = {}
+    b = {}
+    loop j=1..N
+        bundle z = exuber_mon_one(X[,j], "", o, 2, 0)
+        a ~= z.stat
+        b |= z.delta
+    endloop
+    chk("qpwy", a, rd(DIR, "qpwy", "$s"), &RES)
+    chk("qpwyd", b, rd(DIR, "qpwyd", "$s"), &RES)
+    if "$s" == "A"
+        o.method = "qpsy"
+        o.tau = 0.5
+        set stopwatch
+        a = {}
+        loop j=1..2
+            bundle z = exuber_mon_one(X[,j], "", o, 2, 0)
+            a ~= z.stat
+        endloop
+        printf "     (qpsy: %.1f s for two series)\n", $stopwatch
+        chk("qpsy", a, rd(DIR, "qpsy", "$s"), &RES)
+    endif
+    bundle o2 = _(lead_lag = NA, max_lag = 6, draws = 20, level = 0.95, window = 0, delay = 2, bandwidth = 0, r_grid = {})
+    bundle z = exuber_cobubble(X[,2], X[,1], o2, 0)
+    chk("cob", z.stat ~ z.lag, rd(DIR, "cob", "$s"), &RES)
+    z = exuber_contagion(X[,2], X[,1], o2)
+    chk("cont", z.coef, rd(DIR, "cont", "$s"), &RES)
+    chk("conth", z.h ~ z.window, rd(DIR, "conth", "$s"), &RES)
+    o2.bandwidth = 0.2
+    z = exuber_contagion(X[,2], X[,1], o2)
+    chk("cont2", z.coef, rd(DIR, "cont2", "$s"), &RES)
+    loop foreach t normal cauchy
+        # R reports a negative doubling time for a root below 1; here it is missing
+        matrix rr = rd(DIR, "root$t", "$s")
+        chk("root$t", exuber_root(X[50:66,1], 0.95, "$t"), (rr .< 0) ? NA : rr, &RES)
+    endloop
+endloop
+printf "%d comparisons, %d outside 1e-6\n", RES[1], RES[2]

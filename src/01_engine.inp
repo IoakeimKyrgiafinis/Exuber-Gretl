@@ -1,0 +1,958 @@
+# =====================================================================
+# exuber for gretl, version 1.0
+# Tests, dating and real-time monitoring of bubbles.
+#
+# gretl version: Copyright (C) 2026 Ioakeim Kyrgiafinis and
+#   Theodore Panagiotidis
+# Based on the R package exuber: Copyright (C) Kostas Vasilopoulos,
+#   Efthymios Pavlidis, Enrique Martinez-Garcia and Simon Spavound
+#   (https://github.com/kvasilopoulos/exuber), development version
+#   2.0.0.9000 at commit 8044973ab25b1bb82092607877030560b8968de3
+#   (23 December 2026)
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or (at
+# your option) any later version. It is distributed in the hope that it
+# will be useful, but WITHOUT ANY WARRANTY; without even the implied
+# warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+# the file LICENSE or <https://www.gnu.org/licenses/>.
+# =====================================================================
+
+# ---------------------------------------------------------------------
+# 1. Small helpers
+# ---------------------------------------------------------------------
+
+function void exuber_progress (scalar done, scalar total)
+    # one line, overwritten in place; at most 100 updates per run
+    if done == 1 || floor(100*done/total) > floor(100*(done-1)/total)
+        printf "  simulating: %6.2f%%\r", 100 * done / total
+        flush
+    endif
+end function
+
+function void exuber_progress_end (void)
+    printf "                              \r"
+    flush
+end function
+
+function scalar exuber_rint (scalar x)
+    # round half to even, as R and Python do
+    scalar f = floor(x)
+    scalar d = x - f
+    if d < 0.5
+        return f
+    elif d > 0.5
+        return f + 1
+    endif
+    return f % 2 == 0 ? f : f + 1
+end function
+
+function matrix exuber_quant (const matrix X, const matrix p)
+    # quantiles by column, linear interpolation (type 7)
+    set quantile_type Q7
+    return quantile(X, p)
+end function
+
+function matrix exuber_quant_rows (const matrix X, const matrix p)
+    # quantiles of every row of X (one column per draw). Draws that could
+    # not be computed (no variation in any window) are left out.
+    if sumc(sumr(!ok(X))) == 0
+        return exuber_quant(X', p)'
+    endif
+    matrix ret = NA * ones(rows(X), nelem(p))
+    loop i=1..rows(X)
+        matrix v = X[i,]'
+        v = selifr(v, ok(v))
+        if rows(v) > 1
+            ret[i,] = exuber_quant(v, p)'
+        endif
+    endloop
+    return ret
+end function
+
+function matrix exuber_pvals (const matrix draws, const matrix st)
+    # share of draws above each statistic (columns)
+    # missing without draws: ready-made critical values
+    matrix ret = NA * ones(1, cols(st))
+    loop i=1..cols(st)
+        if ok(st[i]) && rows(draws) > 0
+            matrix v = draws[,i]
+            v = selifr(v, ok(v))
+            if rows(v) > 0
+                ret[i] = meanc(v .> st[i])
+            endif
+        endif
+    endloop
+    return ret
+end function
+
+function scalar exuber_minwin (scalar T)
+    # Phillips, Shi and Yu (2015): (0.01 + 1.8/sqrt(T)) T
+    return floor((0.01 + 1.8/sqrt(T)) * T)
+end function
+
+function matrix exuber_ols (const matrix y, const matrix X, matrix *u)
+    # least squares; collinear regressors (a flat or exactly growing series)
+    # get the solution of smallest norm instead of an error
+    matrix sc = maxc(abs(X))
+    sc = sc + (sc .= 0)
+    matrix Z = X ./ sc
+    matrix b = {}
+    if rank(Z) < cols(Z)
+        b = ginv(Z) * y
+        u = y - Z*b
+    else
+        b = mols(y, Z, &u)
+    endif
+    return b ./ sc'
+end function
+
+function void exuber_flat (string name, string fn)
+    printf "%s: '%s' hardly moves in part of the sample, repeats a few values or follows an\n", fn, name
+    print "exact rule; this statistic cannot be computed"
+    funcerr "too little variation"
+end function
+
+function matrix exuber_arfilter (const matrix x, const matrix phi, const matrix init)
+    # y(t) = x(t) + sum phi(k) y(t-k); init holds y(0), y(-1), ...
+    scalar p = rows(phi)
+    matrix z = varsimul(phi', x, mreverse(init))
+    return z[p+1:rows(z)]
+end function
+
+# ---------------------------------------------------------------------
+# 2. Recursive ADF statistics
+# ---------------------------------------------------------------------
+
+function matrix exuber_path_adf (const matrix y0, int minw, int lag, matrix *badf)
+    # ADF t-ratios with a constant for every window of at least minw
+    # observations. Cross-products come from cumulated sums, so all the
+    # windows that end at the same date are handled in one step.
+    # Returns the backward sup ADF sequence; badf gets the ADF sequence
+    # of the windows that start at the first observation. This is the fast
+    # version, for simulated series; see exuber_path_adf_exact().
+    matrix y = y0 .- meanc(y0)
+    scalar T = rows(y)
+    scalar R = T - 1 - lag
+    matrix dy = y[2:T] - y[1:T-1]
+    matrix x = y[lag+1:T-1]
+    matrix d = dy[lag+1:T-1]
+    scalar m1 = minw - 1
+    matrix ret = zeros(R-m1,1)
+    badf = ret
+    if lag == 0
+        # columns: x, d, x^2, xd, d^2
+        matrix C = zeros(1,5) | cum(x ~ d ~ x.^2 ~ x.*d ~ d.^2)
+        matrix N = seq(R,1)'
+        loop e=minw..R
+            matrix S = C[e+1,] .- C[1:e-m1,]
+            matrix n = N[R-e+1:R-m1]
+            matrix mx = S[,1] ./ n
+            matrix sxx = S[,3] - mx .* S[,1]
+            matrix sxy = S[,4] - mx .* S[,2]
+            matrix syy = S[,5] - S[,2].^2 ./ n
+            matrix t = sxy ./ sqrt((syy .* sxx - sxy.^2) ./ (n .- 2))
+            ret[e-m1] = maxc(t)
+            badf[e-m1] = t[1]
+        endloop
+        return ret
+    endif
+    matrix Z = ones(R,1)
+    loop j=1..lag
+        Z ~= dy[lag+1-j:T-1-j]
+    endloop
+    Z ~= x ~ d
+    scalar k = cols(Z)
+    # one column per pair (i,j); ix gives its position
+    matrix C = {}
+    matrix ix = zeros(k,k)
+    scalar c = 0
+    loop i=1..k
+        loop j=i..k
+            c++
+            ix[i,j] = c
+            C ~= Z[,i] .* Z[,j]
+        endloop
+    endloop
+    C = zeros(1,c) | cum(C)
+    # elimination step p: S(i,j) = S(i,j) - S(p,i) S(p,j) / S(p,p)
+    matrices TG = array(k-2)
+    matrices LI = array(k-2)
+    matrices RJ = array(k-2)
+    loop p=1..k-2
+        matrix a1 = {}
+        matrix a2 = {}
+        matrix a3 = {}
+        loop i=p+1..k
+            loop j=i..k
+                a1 ~= ix[i,j]
+                a2 ~= ix[p,i]
+                a3 ~= ix[p,j]
+            endloop
+        endloop
+        TG[p] = a1
+        LI[p] = a2
+        RJ[p] = a3
+    endloop
+    scalar q1 = ix[k-1,k-1]
+    scalar q2 = ix[k-1,k]
+    scalar q3 = ix[k,k]
+    loop e=minw..R
+        matrix S = C[e+1,] .- C[1:e-m1,]
+        matrix n = S[,1]
+        loop p=1..k-2
+            S[,TG[p]] = S[,TG[p]] - S[,LI[p]] .* S[,RJ[p]] ./ S[,ix[p,p]]
+        endloop
+        matrix sxy = S[,q2]
+        matrix t = sxy ./ sqrt((S[,q3] .* S[,q1] - sxy.^2) ./ (n .- (k-1)))
+        ret[e-m1] = maxc(t)
+        badf[e-m1] = t[1]
+    endloop
+    return ret
+end function
+
+function matrix exuber_tratio (const matrix sxx, const matrix sxy, const matrix syy,
+                                const matrix sx0, const matrix sy0, const matrix df)
+    # t-ratios of the slope for many windows. A window in which the level or
+    # the difference does not vary tells nothing and is set to missing. An
+    # exact fit would give an infinite value; it is kept large and finite.
+    # sx0, sy0: sums of squares before anything was taken out.
+    matrix good = (sxx .> 1e-13*sx0) .* (syy .> 1e-13*sy0)
+    matrix den = good ? sxx : 1
+    matrix ssr = syy - sxy.^2 ./ den
+    matrix floor0 = 1e-13*syy
+    ssr = (ssr .> floor0) ? ssr : floor0
+    matrix q = good ? ssr .* den ./ df : 1
+    return good ? sxy ./ sqrt(q) : NA
+end function
+
+function matrix exuber_path_adf_exact (const matrix y, int minw, int lag, matrix *badf)
+    # Same as exuber_path_adf(), for data. The sums run backwards from the end
+    # of the windows and the level is measured from that point, so nothing is
+    # lost when a series grows by many orders of magnitude (hyperinflation).
+    scalar T = rows(y)
+    scalar R = T - 1 - lag
+    matrix dy = y[2:T] - y[1:T-1]
+    matrix x = y[lag+1:T-1]
+    matrix d = dy[lag+1:T-1]
+    scalar m1 = minw - 1
+    matrix ret = NA * ones(R-m1,1)
+    badf = ret
+    matrix Z = ones(R,1)
+    loop j=1..lag
+        Z ~= dy[lag+1-j:T-1-j]
+    endloop
+    Z ~= x ~ d
+    scalar k = cols(Z)
+    loop e=minw..R
+        matrix W = mreverse(Z[1:e,])
+        W[,k-1] = W[,k-1] .- x[e]
+        matrix n = seq(minw,e)'
+        # S[p] holds the cross-products of column p with columns p, p+1, ...
+        matrices S = array(k)
+        loop i=1..k
+            S[i] = cum(W[,i] .* W[,i:k])[minw:e,]
+        endloop
+        matrix x0 = S[k-1][,1]
+        matrix y0 = S[k][,1]
+        matrix good = ones(rows(n),1)
+        loop h=1..k-2
+            matrix P = S[h]
+            matrix piv = P[,1]
+            matrix fine = h == 1 ? ones(rows(piv),1) : piv .> 1e-13*(D0[,h])
+            good = good .* fine
+            piv = fine ? piv : 1
+            matrix f = fine .* P ./ piv
+            loop i=h+1..k
+                S[i] = S[i] - f[,i-h+1] .* P[,i-h+1:k-h+1]
+            endloop
+            if h == 1
+                # variation around the window means, before the elimination
+                matrix D0 = zeros(rows(n),k)
+                loop i=2..k
+                    D0[,i] = S[i][,1]
+                endloop
+            endif
+        endloop
+        matrix q = S[k-1]
+        matrix t = exuber_tratio(q[,1], q[,2], S[k][,1], x0, y0, n .- (k-1))
+        t = good ? t : NA
+        ret[e-m1] = maxc(t, 1)
+        badf[e-m1] = t[rows(t)]
+    endloop
+    return ret
+end function
+
+function matrix exuber_path_df (const matrix y, int minw, const matrix s2, matrix *badf, bool exact)
+    # Dickey-Fuller t-ratios without a constant, on y minus its first
+    # value. With s2 (one variance per difference) the regression is
+    # weighted by 1/s2 and the error variance is not estimated.
+    # exact: sums run backwards from the end of the windows, for data.
+    scalar T = rows(y)
+    scalar R = T - 1
+    matrix x = y[1:R] .- y[1]
+    matrix d = y[2:T] - y[1:R]
+    scalar wgt = rows(s2) > 1
+    matrix w = wgt ? 1 ./ s2 : ones(R,1)
+    matrix V = (w .* x.^2) ~ (w .* x .* d) ~ (d.^2)
+    matrix C = zeros(1,3) | cum(V)
+    matrix ret = zeros(R-minw+1,1)
+    badf = ret
+    loop e=minw..R
+        # one row per window, the longest first
+        matrix S = exact ? mreverse(cum(mreverse(V[1:e,]))[minw:e,]) : C[e+1,] .- C[1:e-minw+1,]
+        matrix t = {}
+        if wgt
+            t = S[,2] ./ sqrt(S[,1])
+        else
+            matrix len = seq(e, minw)'
+            if exact
+                t = exuber_tratio(S[,1], S[,2], S[,3], S[,1], S[,3], len .- 1)
+            else
+                t = S[,2] ./ sqrt((S[,3] .* S[,1] - S[,2].^2) ./ (len .- 1))
+            endif
+        endif
+        badf[e-minw+1] = t[1]
+        ret[e-minw+1] = maxc(t, 1)
+    endloop
+    return ret
+end function
+
+function scalar exuber_hard (const matrix y, int minw, int lag)
+    # 1 if the fast sums are not accurate enough for this series (flat parts
+    # or a huge range); its bootstrap samples are then computed exactly too
+    matrix b1 = {}
+    matrix b2 = {}
+    matrix d = exuber_path_adf(y, minw, lag, &b1) - exuber_path_adf_exact(y, minw, lag, &b2)
+    return sumc(!ok(d)) > 0 || maxc(abs(misszero(d))) > 1e-7
+end function
+
+function matrix exuber_path_any (const matrix y, int minw, int lag, matrix *badf, scalar hard)
+    if sumc(!ok(y)) > 0 || maxc(abs(misszero(y))) > 1e70
+        # a simulated path that ran off to infinity
+        badf = NA * ones(rows(y)-minw-lag,1)
+        return badf
+    elif hard
+        return exuber_path_adf_exact(y, minw, lag, &badf)
+    endif
+    return exuber_path_adf(y, minw, lag, &badf)
+end function
+
+# ---------------------------------------------------------------------
+# 3. Volatility: kernel estimates and transformed series
+# ---------------------------------------------------------------------
+
+function matrix exuber_kernel (const matrix u, string kernel)
+    if kernel == "uniform"
+        return (abs(u) .<= 1) ./ 2
+    endif
+    return exp(-0.5 * u.^2) ./ sqrt(2*$pi)
+end function
+
+function matrix exuber_spotvol_h (const matrix e2, const matrix D, scalar h, string kernel, bool loo)
+    # D: evaluation points (rows) minus observations 2..n (columns)
+    matrix W = exuber_kernel(D ./ h, kernel)
+    if loo
+        W = W .* (abs(D) .> 1.5e-8)
+    endif
+    matrix ws = sumr(W)
+    matrix num = W * e2
+    matrix ret = num ./ (ws + (ws .= 0))
+    if sumc(ws .= 0) > 0
+        # no observation inside the window: the average variance
+        scalar all = meanc(e2)
+        ret = (ws .= 0) ? all : ret
+    endif
+    return ret
+end function
+
+function matrix exuber_spotvol (const matrix e, string kernel, scalar h)
+    # Nadaraya-Watson spot variance of e; when h <= 0 the bandwidth is
+    # chosen by leave-one-out cross-validation (Harvey, Leybourne and Zu 2019)
+    scalar n = rows(e)
+    matrix tg = seq(1,n)' ./ n
+    matrix e2 = e[2:n].^2
+    matrix D = tg[2:n]' .- tg
+    scalar hh = h
+    if hh <= 0
+        matrix grid = exp(log(1/(2*n)) + seq(0,9)' .* (log(1/6) - log(1/(2*n))) ./ 9)
+        matrix sse = zeros(10,1)
+        loop i=1..10
+            matrix v = exuber_spotvol_h(e2, D, grid[i], kernel, 1)
+            sse[i] = meanc((e2 - v[2:n]).^2)
+        endloop
+        hh = grid[iminc(sse)]
+    endif
+    return exuber_spotvol_h(e2, D, hh, kernel, 0)
+end function
+
+function matrix exuber_sgn (const matrix x)
+    return (x .> 0) - (x .< 0)
+end function
+
+function matrix exuber_tr_sign (const matrix y, bool demean)
+    # cumulated signs of the differences (Harvey, Leybourne and Zu 2020)
+    scalar T = rows(y)
+    matrix s = exuber_sgn(y[2:T] - y[1:T-1])
+    if demean
+        s = s - cum(s) ./ seq(1,T-1)'
+    endif
+    return 0 | cum(s)
+end function
+
+function matrix exuber_tr_kernel (const matrix y, string kernel, scalar h)
+    # differences divided by the spot volatility, then cumulated
+    # (Harvey, Leybourne, Taylor and Zu 2025). Loses the first observation.
+    scalar T = rows(y)
+    matrix d = y[2:T] - y[1:T-1]
+    scalar hh = h > 0 ? h : 0.1 * (T-1)^(-0.25)
+    return cum(d ./ sqrt(exuber_spotvol(d, kernel, hh)))
+end function
+
+function matrix exuber_tt_index (const matrix y, string kernel, scalar h)
+    # original row behind each position in transformed time
+    # (Kurozumi, Skrobotov and Tsarev 2023)
+    scalar T = rows(y)
+    scalar n = T - 1
+    matrix yc = y .- y[1]
+    matrix d = yc[2:T] - yc[1:n]
+    matrix x = yc[1:n]
+    scalar hh = h > 0 ? h : n^(-0.4)
+    matrix i = seq(1,n)'
+    matrix U = (i' .- i) ./ (n*hh)
+    matrix W = kernel == "uniform" ? abs(U) .<= 1 : exuber_kernel(U, "gaussian")
+    matrix sxx = W * x.^2
+    matrix sxy = W * (x .* d)
+    matrix delta = (sxx .> 0) .* sxy ./ (sxx + (sxx .<= 0))
+    matrix e = d - delta .* x
+    # truncation: largest residual sd over local windows
+    scalar win = xmax(2, exuber_rint(0.1*n))
+    scalar ns = xmax(1, exuber_rint(0.9*n))
+    matrix c1 = 0 | cum(e)
+    matrix c2 = 0 | cum(e.^2)
+    scalar cbar = 0
+    loop a=1..ns
+        scalar b = xmin(a+win, n)
+        scalar m = b - a + 1
+        if m > 1
+            scalar s1 = c1[b+1] - c1[a]
+            scalar v = (c2[b+1] - c2[a] - s1^2/m) / (m-1)
+            cbar = xmax(cbar, v)
+        endif
+    endloop
+    scalar psi = sqrt(cbar) * n^(1/7)
+    e = (abs(e) .>= psi) ? 0 : e
+    matrix eta = 0 | cum(e.^2)
+    if !(eta[T] > 0)
+        return {}               # no variance left to follow
+    endif
+    eta = eta ./ eta[T]
+    # inverse of the variance profile, by linear interpolation
+    matrix idx = zeros(T,1)
+    scalar j = 1
+    loop s=1..T
+        scalar g = (s-1)/n
+        loop while j < T && eta[xmin(j+1,T)] <= g
+            j++
+        endloop
+        scalar pos = j - 1
+        if j < T
+            pos += (g - eta[j]) / (eta[j+1] - eta[j])
+        endif
+        idx[s] = 1 + xmin(xmax(exuber_rint(pos), 0), n)
+    endloop
+    return idx
+end function
+
+function matrix exuber_tt_rows (const matrix idx, int minw)
+    # row of the transformed-time sequence that each original date reports
+    scalar T = rows(idx)
+    matrix r = zeros(T-minw,1)
+    scalar k = 0
+    loop t=1..T
+        loop while k < T && idx[xmin(k+1,T)] <= t
+            k++
+        endloop
+        if t > minw
+            r[t-minw] = k - minw
+        endif
+    endloop
+    return r
+end function
+
+function matrix exuber_take (const matrix x, const matrix r)
+    # rows r of x, missing where r < 1
+    matrix ret = x[(r .< 1) ? 1 : r,]
+    loop i=1..rows(r)
+        if r[i] < 1
+            ret[i,] = NA
+        endif
+    endloop
+    return ret
+end function
+
+# ---------------------------------------------------------------------
+# 4. One series: the sequences for each recursive test
+# ---------------------------------------------------------------------
+
+function bundle exuber_path (const matrix y, string test, int minw, int lag, string kernel, scalar h)
+    # Returns badf, bsadf and what is needed to simulate the null.
+    bundle r
+    matrix ba = {}
+    matrix bs = {}
+    r.skip = 0           # observations lost by the transformation
+    r.T = rows(y)
+    r.minw = minw > 0 ? minw : exuber_minwin(r.T)
+    r.lag = lag
+    if test == "psy"
+        bs = exuber_path_adf_exact(y, r.minw, lag, &ba)
+    elif test == "kernel"
+        matrix z = exuber_tr_kernel(y, kernel == "" ? "gaussian" : kernel, h)
+        r.skip = 1
+        r.T = rows(z)
+        r.minw = minw > 0 ? minw : exuber_minwin(r.T)
+        bs = exuber_path_adf_exact(z, r.minw, 0, &ba)
+    elif test == "time"
+        matrix ii = exuber_tt_index(y, kernel == "" ? "uniform" : kernel, h)
+        if rows(ii) == 0
+            r.gsadf = NA
+            return r
+        endif
+        bs = exuber_path_df(y[ii], r.minw, {0}, &ba, 1)
+        r.rowmap = exuber_tt_rows(ii, r.minw)
+    elif test == "sign"
+        bs = exuber_path_df(exuber_tr_sign(y, 0), r.minw, {0}, &ba, 1)
+    elif test == "signdm"
+        bs = exuber_path_df(exuber_tr_sign(y, 1), r.minw, {0}, &ba, 1)
+    elif test == "sbz"
+        scalar T = rows(y)
+        r.s2 = exuber_spotvol(y[2:T] - y[1:T-1], kernel == "" ? "gaussian" : kernel, h)
+        bs = exuber_path_df(y, r.minw, r.s2, &ba, 1)
+    endif
+    r.adf = ba[rows(ba)]
+    r.sadf = maxc(ba, 1)
+    r.gsadf = maxc(bs, 1)
+    if test == "time"
+        ba = exuber_take(ba, r.rowmap)
+        bs = exuber_take(bs, r.rowmap)
+    endif
+    r.badf = ba
+    r.bsadf = bs
+    return r
+end function
+
+# ---------------------------------------------------------------------
+# 5. Critical values
+# ---------------------------------------------------------------------
+
+function matrix exuber_multipliers (scalar n, string dist)
+    if dist == "rademacher"
+        return 2 * (muniform(n,1) .> 0.5) - 1
+    elif dist == "skewed"
+        # Hafner (2020): mean 0, variance 1, third moment 1
+        return mnormal(n,1) ./ sqrt(2) + (mnormal(n,1).^2 - 1) ./ 2
+    endif
+    return mnormal(n,1)
+end function
+
+function scalar exuber_lagselect (const matrix y, int maxlag, string crit)
+    # AIC or BIC over the ADF regressions with 0..maxlag lags
+    scalar T = rows(y)
+    matrix d = y[2:T] - y[1:T-1]
+    matrix ic = zeros(maxlag+1,1)
+    loop q=0..maxlag
+        scalar n = T - 1 - q
+        matrix X = ones(n,1) ~ y[q+1:T-1]
+        loop j=1..q
+            X ~= d[q+1-j:T-1-j]
+        endloop
+        matrix u = {}
+        exuber_ols(d[q+1:T-1], X, &u)
+        scalar df = cols(X) + 1
+        ic[q+1] = n*(log(2*$pi) + 1 - log(n) + log(sumc(u.^2))) + (crit == "aic" ? 2 : log(n))*df
+    endloop
+    return iminc(ic) - 1
+end function
+
+function scalar exuber_unstable (const matrix phi)
+    # 1 if the autoregression of the differences is explosive
+    scalar p = rows(phi)
+    if p == 0
+        return 0
+    elif p == 1
+        return abs(phi[1]) >= 1
+    endif
+    matrix F = phi' | (I(p-1) ~ zeros(p-1,1))
+    matrix ev = eiggen2(F)
+    return maxc(abs(ev)) >= 1
+end function
+
+function void exuber_warn_null (string name)
+    printf "Note: '%s' grows so fast that its differences are explosive as well. The bootstrap\n", name
+    print "fits a model to them and is not reliable here; compare with crit = mc or wild."
+end function
+
+function bundle exuber_nullfit (const matrix y, int lag, string select)
+    # AR(lag) in differences, the null model of Phillips and Shi (2020)
+    bundle f
+    f.p = select == "fixed" ? lag : exuber_lagselect(y, lag, select)
+    scalar T = rows(y)
+    matrix d = y[2:T] - y[1:T-1]
+    scalar n = T - 1 - f.p
+    matrix X = ones(n,1)
+    loop j=1..f.p
+        X ~= d[f.p+1-j:T-1-j]
+    endloop
+    matrix u = {}
+    matrix b = exuber_ols(d[f.p+1:T-1], X, &u)
+    f.phi = f.p > 0 ? b[2:rows(b)] : {}
+    f.explosive = exuber_unstable(f.phi)
+    f.u = u
+    f.y1 = y[1]
+    f.d0 = f.p > 0 ? d[1:f.p] : {}
+    return f
+end function
+
+function matrix exuber_nullsim (const bundle f, int T)
+    # one sample of length T: resampled residuals times N(0,1) weights
+    scalar n = T - 1 - f.p
+    matrix pick = mrandgen(i, 1, rows(f.u), n, 1)
+    matrix v = mnormal(n,1) .* f.u[pick]
+    matrix d = v
+    if f.p > 0
+        d = f.d0 | exuber_arfilter(v, f.phi, mreverse(f.d0))
+    endif
+    return f.y1 | (f.y1 + cum(d))
+end function
+
+function bundle exuber_cv_collect (const matrix A, const matrix BA, const matrix BS, string rule)
+    # A: draws of adf, sadf, gsadf; BA, BS: sequences, one column per draw
+    matrix p = {0.90, 0.95, 0.99}
+    bundle c
+    c.draws = A
+    c.stat = exuber_quant_rows(A', p)       # rows adf, sadf, gsadf
+    if rule == "cummax"
+        # Phillips-Shi-Yu date by date values: running maximum of the ADF path
+        matrix M = BA
+        loop i=2..rows(M)
+            matrix up = M[i-1,]
+            M[i,] = (M[i,] .> up) ? M[i,] : up
+        endloop
+        c.bsadf = exuber_quant(M', p)'
+        c.badf = ones(rows(M),1) .* {-0.44, -0.08, 0.6}
+    elif rule == "cummax_bs"
+        matrix M = BS
+        loop i=2..rows(M)
+            matrix up = M[i-1,]
+            M[i,] = (M[i,] .> up) ? M[i,] : up
+        endloop
+        c.bsadf = exuber_quant(M', p)'
+        c.badf = ones(rows(M),1) .* {-0.44, -0.08, 0.6}
+    else
+        c.bsadf = exuber_quant_rows(BS, p)
+        c.badf = exuber_quant_rows(BA, p)
+    endif
+    return c
+end function
+
+function matrix exuber_interp (const matrix X, const matrix at)
+    # linear interpolation: X has the sorted positions in column 1
+    scalar n = rows(X)
+    matrix ret = zeros(rows(at), cols(X)-1)
+    scalar j = 1
+    loop i=1..rows(at)
+        scalar v = at[i]
+        loop while j < n - 1 && X[j+1,1] < v
+            j++
+        endloop
+        if n == 1
+            ret[i,] = X[1,2:]
+        else
+            scalar w = (v - X[j,1]) / (X[j+1,1] - X[j,1])
+            w = xmin(xmax(w, 0), 1)
+            ret[i,] = (1-w)*X[j,2:] + w*X[j+1,2:]
+        endif
+    endloop
+    return ret
+end function
+
+function bundle exuber_cv_table (int T, int minw, int lag)
+    # Ready-made critical values: 5000 random walks per lag. The file has the
+    # columns kind, lag, key, position, 90%, 95%, 99%. Kind 1: ADF by number
+    # of regression rows; 2: GSADF by sample size; 3: running maximum of the
+    # ADF path by smallest window and row.
+    if T > 4000 || lag > 4 || minw != exuber_minwin(T)
+        print "Ready-made critical values cover up to 4000 observations, 0 to 4 lags and the"
+        print "usual smallest window (window = 0). Use crit = \"mc\" for other cases."
+        funcerr "no ready-made critical values"
+    endif
+    # plain text, so that sessions running at the same time share no temporary file
+    string f = "@pkgdir/critical_values.mat"
+    matrix M = {}
+    catch M = mread(f)
+    if $error || rows(M) == 0
+        funcerr "exuber: the file with the ready-made critical values was not found"
+    endif
+    M = selifr(M, M[,2] .= lag)
+    scalar R = T - 1 - lag
+    matrix a = selifr(M, M[,1] .= 1)[,4:7]
+    matrix g = selifr(M, M[,1] .= 2)[,4:7]
+    matrix h = selifr(M, (M[,1] .= 3) .* (M[,3] .= minw))
+    if T < g[1,1] || rows(h) == 0
+        funcerr "exuber: the sample is too short for the ready-made critical values"
+    endif
+    bundle c
+    c.bsadf = exuber_interp(h[,4:7], seq(minw,R)')
+    c.badf = ones(rows(c.bsadf),1) .* {-0.44, -0.08, 0.6}
+    c.stat = exuber_interp(a, {R}) | c.bsadf[rows(c.bsadf),] | exuber_interp(g, {T})
+    c.draws = {}
+    return c
+end function
+
+function bundle exuber_cv_series (const matrix y, const bundle r, string test, string cv,
+                               int draws, string mult, string lagsel, scalar tb, scalar done0, scalar total, bool show)
+    # Critical values for one series. y is the series that was tested.
+    # tb above 0 (wildps only): length of the simulated samples. The values
+    # then control the false alarms over tb observations and are the same
+    # at every date (Phillips and Shi 2020).
+    if cv == "table"
+        return exuber_cv_table(r.T, r.minw, r.lag)
+    endif
+    scalar T = tb > 0 ? tb : r.T
+    scalar minw = r.minw
+    scalar lag = r.lag
+    scalar P = tb > 0 ? T - minw - lag : rows(r.bsadf)
+    matrix A = zeros(draws,3)
+    matrix BA = zeros(P,draws)
+    matrix BS = zeros(P,draws)
+    string rule = "own"
+    matrix d = {}
+    bundle f
+    if cv == "wild"
+        d = y[2:rows(y)] - y[1:rows(y)-1]
+    elif cv == "wildps"
+        f = exuber_nullfit(y, lag, lagsel)
+        if f.explosive && show
+            exuber_warn_null(r.name)
+        endif
+    endif
+    scalar hard = cv == "mc" ? 0 : exuber_hard(y, minw, lag)
+    loop b=1..draws
+        matrix ba = {}
+        matrix bs = {}
+        matrix x = {}
+        if cv == "wild"
+            x = 0 | cum(exuber_multipliers(rows(d), mult) .* d)
+        elif cv == "wildps"
+            x = exuber_nullsim(f, T)
+        else
+            x = cum(mnormal(T,1))
+        endif
+        if test == "psy" || test == "kernel"
+            bs = exuber_path_any(x, minw, lag, &ba, hard)
+        elif test == "time"
+            bs = exuber_path_df(x, minw, {0}, &ba, 0)
+        elif test == "sign"
+            bs = exuber_path_df(exuber_tr_sign(x, 0), minw, {0}, &ba, 0)
+        elif test == "signdm"
+            bs = exuber_path_df(exuber_tr_sign(x, 1), minw, {0}, &ba, 0)
+        elif test == "sbz"
+            bs = exuber_path_df(x, minw, r.s2, &ba, hard)
+        endif
+        BA[,b] = ba
+        BS[,b] = bs
+        A[b,] = ba[P] ~ maxc(ba, 1) ~ maxc(bs, 1)
+        if show
+            exuber_progress(done0 + b, total)
+        endif
+    endloop
+    if cv == "mc" && (test == "psy" || test == "kernel")
+        rule = "cummax"
+    endif
+    bundle c = exuber_cv_collect(A, BA, BS, rule)
+    if tb > 0
+        c.bsadf = ones(rows(r.bsadf),1) .* c.stat[3,]
+        c.badf = ones(rows(r.bsadf),1) .* c.stat[2,]
+    endif
+    if test == "time"
+        c.bsadf = exuber_take(c.bsadf, r.rowmap)
+        c.badf = exuber_take(c.badf, r.rowmap)
+    endif
+    return c
+end function
+
+function matrix exuber_pc (const matrix X, matrix *load, matrix *share)
+    # principal components of a centred panel, the largest first
+    matrix Xc = X .- meanc(X)
+    matrix V = {}
+    matrix ev = eigensym(Xc'Xc, &V)
+    scalar N = cols(X)
+    load = V[,seq(N,1)]
+    ev = mreverse(vec(ev))
+    share = ev ./ sumc(ev)
+    loop i=1..N
+        if load[imaxc(abs(load[,i])),i] < 0
+            load[,i] = -load[,i]
+        endif
+    endloop
+    return Xc * load
+end function
+
+function bundle exuber_cv_common (int T, int N, int minw, int draws, bool show)
+    # null of the common-bubble test: N independent random walks
+    scalar P = T - minw
+    matrix A = zeros(draws,3)
+    matrix BA = zeros(P,draws)
+    matrix BS = zeros(P,draws)
+    loop b=1..draws
+        matrix l = {}
+        matrix s = {}
+        matrix ba = {}
+        matrix f = exuber_pc(cum(mnormal(T,N)), &l, &s)[,1]
+        matrix bs = exuber_path_adf(f, minw, 0, &ba)
+        BA[,b] = ba
+        BS[,b] = bs
+        A[b,] = ba[P] ~ maxc(ba) ~ maxc(bs)
+        if show
+            exuber_progress(b, draws)
+        endif
+    endloop
+    return exuber_cv_collect(A, BA, BS, "cummax_bs")
+end function
+
+function bundle exuber_cv_panel (const matrix Y, const strings names, int minw, int lag, int draws, bool show)
+    # sieve bootstrap for the panel statistic (Pavlidis et al. 2016): the
+    # same resampled dates for every series keep cross-sectional dependence
+    scalar T = rows(Y)
+    scalar N = cols(Y)
+    scalar n = T - 2 - lag
+    matrix E = zeros(n,N)
+    matrix I0 = zeros(lag+1,N)
+    matrix A0 = zeros(N,1)
+    matrix Phi = zeros(lag+1,N)
+    loop j=1..N
+        matrix d = Y[2:T,j] - Y[1:T-1,j]
+        matrix X = ones(n,1)
+        loop k=1..lag+1
+            X ~= d[lag+2-k:T-1-k]
+        endloop
+        matrix u = {}
+        matrix cf = exuber_ols(d[lag+2:T-1], X, &u)
+        E[,j] = u
+        A0[j] = cf[1]
+        Phi[,j] = cf[2:lag+2]
+        if exuber_unstable(Phi[,j]) && show
+            exuber_warn_null(names[j])
+        endif
+        I0[,j] = mreverse(d[1:lag+1])
+    endloop
+    scalar P = T - minw - lag
+    matrix BS = zeros(P,draws)
+    matrix hard = zeros(N,1)
+    loop j=1..N
+        hard[j] = exuber_hard(Y[,j], minw, lag)
+    endloop
+    loop b=1..draws
+        matrix pick = mrandgen(i, 1, n, n, 1)
+        matrix acc = zeros(P,1)
+        loop j=1..N
+            matrix v = E[pick,j]
+            v = v .- meanc(v) .+ A0[j]
+            matrix d = mreverse(I0[,j]) | exuber_arfilter(v, Phi[,j], I0[,j])
+            matrix ba = {}
+            acc += exuber_path_any(Y[1,j] | (Y[1,j] + cum(d)), minw, lag, &ba, hard[j])
+        endloop
+        BS[,b] = acc ./ N
+        if show
+            exuber_progress(b, draws)
+        endif
+    endloop
+    matrix p = {0.90, 0.95, 0.99}
+    bundle c
+    c.draws = maxc(BS, 1)'
+    c.stat = exuber_quant_rows(c.draws', p)
+    c.bsadf = exuber_quant_rows(BS, p)
+    return c
+end function
+
+# ---------------------------------------------------------------------
+# 6. Dating by crossings of the critical values
+# ---------------------------------------------------------------------
+
+function matrix exuber_runs (const matrix x)
+    # start and end (exclusive) of every run of ones
+    matrix ret = {}
+    scalar n = rows(x)
+    scalar s = 0
+    loop i=1..n
+        if x[i] == 1
+            if s == 0
+                s = i
+            endif
+        elif s > 0
+            ret |= {s, i}
+            s = 0
+        endif
+    endloop
+    if s > 0
+        ret |= {s, n+1}
+    endif
+    return ret
+end function
+
+function matrix exuber_episodes (const matrix stat, const matrix crit, int zadj, int mindur,
+                              const matrix y)
+    # rows: start, peak, end, duration, direction (1 up, -1 down), ongoing.
+    # Positions refer to y. The end is the first date back below the
+    # critical value; an ongoing episode ends at the last observation.
+    matrix above = (ok(stat) .* ok(crit)) .* (misszero(stat) .>= misszero(crit))
+    matrix R = exuber_runs(above)
+    matrix ret = {}
+    scalar n = rows(stat)
+    loop i=1..rows(R)
+        scalar s = R[i,1]
+        scalar e = R[i,2]
+        if e - s < mindur
+            continue
+        endif
+        matrix seg = stat[s:e-1]
+        scalar pk = s + imaxc(seg) - 1
+        scalar dir = y[zadj+pk] >= y[xmax(zadj+s-1,1)] ? 1 : -1
+        scalar on = e > n
+        ret |= {zadj+s, zadj+pk, on ? rows(y) : zadj+e, e-s, dir, on}
+    endloop
+    return ret
+end function
+
+function matrix exuber_episodes_svadf (const matrix badf, int zadj, int mindur, const matrix y)
+    # Sarkar and Wells (2026): log(t)/10 to start, log(t)/2 to end; at most
+    # one episode
+    scalar n = rows(badf)
+    matrix t = zadj + seq(1,n)'
+    matrix R = exuber_runs(badf .> log(t)./10)
+    matrix ret = {}
+    scalar s = 0
+    loop i=1..rows(R)
+        if s == 0 && R[i,2] - R[i,1] >= mindur
+            s = R[i,1]
+        endif
+    endloop
+    if s == 0
+        return ret
+    endif
+    scalar e = n + 1
+    matrix low = (badf .< log(t)./2) .* (seq(1,n)' .> s)
+    matrix Q = exuber_runs(low)
+    loop i=1..rows(Q)
+        if Q[i,2] - Q[i,1] >= mindur
+            e = Q[i,1]
+            break
+        endif
+    endloop
+    matrix seg = badf[s:e-1]
+    seg = ok(seg) ? seg : -$huge
+    scalar pk = s + imaxc(seg) - 1
+    scalar dir = y[zadj+pk] >= y[xmax(zadj+s-1,1)] ? 1 : -1
+    return {zadj+s, zadj+pk, e > n ? rows(y) : zadj+e, e-s, dir, e > n}
+end function

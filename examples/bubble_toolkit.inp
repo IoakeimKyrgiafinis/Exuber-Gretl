@@ -1,0 +1,52 @@
+# Every group of methods once, on simulated series whose bubbles are known.
+set verbose off
+include exuber.gfn
+
+nulldata 160 --preserve
+setobs 4 1980:1
+# one bubble from 1996:1 to 2002:1, two bubbles, and no bubble
+series one = exuber_sim("psy1", 160, _(seed = 3))
+series two = exuber_sim("psy2", 160, _(seed = 5))
+series none = 100 + 6.79 * cum(normal())
+list Y = one two none
+
+print "=== Tests robust to changing volatility ==="
+loop foreach t time kernel sbz sign signdm
+    bundle b = exuber(Y, _(test = "$t", draws = 299, seed = 1))
+endloop
+
+print "=== Tests on the whole sample ==="
+loop foreach m lbi quantile ssu gssu cs gcs cssq gcssq union
+    bundle b = exuber_test(Y, _(method = "$m", draws = 299, seed = 1))
+endloop
+
+print "=== Other ways to date a bubble ==="
+loop foreach m hls hlw pdc knp recovery
+    bundle b = exuber_dates(Y, _(method = "$m", seed = 1))
+endloop
+
+print "=== Real-time monitoring ==="
+loop foreach m bootstrap kurozumi fluc cusum cusumv lbi qpwy
+    bundle b = exuber_monitor(Y, _(method = "$m", train = 0.3, seed = 1))
+endloop
+
+print "=== Two series that share a bubble ==="
+matrix XY = exuber_sim("coexplosive", 160, _(seed = 7, lag = 2))
+series x = XY[,1]
+series y = XY[,2]
+smpl 3 160
+bundle c = exuber_pair(y, x, _(seed = 1))
+exuber_plot(c, "display")
+bundle g = exuber_pair(y, x, _(method = "contagion", delay = 2))
+exuber_plot(g, "display")
+
+print "=== A bubble common to several series ==="
+smpl full
+matrix M = exuber_sim("common", 160, _(series = 4, seed = 6))
+series s1 = M[,1]
+series s2 = M[,2]
+series s3 = M[,3]
+series s4 = M[,4]
+list S = s1 s2 s3 s4
+bundle b = exuber(S, _(test = "common", draws = 299, seed = 1))
+exuber_plot(b, "display")

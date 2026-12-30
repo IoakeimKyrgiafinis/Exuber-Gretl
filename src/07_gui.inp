@@ -1,0 +1,57 @@
+# ---------------------------------------------------------------------
+# 21. Menu dialog
+# ---------------------------------------------------------------------
+
+function bundle exuber_gui (const list Y "Series to test",
+                            const series who[null] "Names of the units (panel data, optional)",
+                            int test[1:6:1] "Test" {"Standard (Phillips, Shi and Yu)", "Time-transformed (changing volatility)", "Kernel-purged (changing volatility)", "Weighted, SBZ (changing volatility)", "Sign-based (changing volatility)", "Common bubble in several series"},
+                            int nlag[0:24:0] "Lags (standard test)",
+                            int crit[1:3:1] "Critical values (standard test)" {"Monte Carlo", "Wild bootstrap (changing volatility)", "Ready-made table (instant, no p-values)"},
+                            int draws[99:99999:999] "Simulation draws",
+                            int level[1:3:2] "Confidence level" {"90%", "95%", "99%"},
+                            int minlen[0:1000:0] "Minimum length of a bubble (0: none)",
+                            bool pan[0] "Panel test for all series together (standard test)",
+                            bool roots[1] "Estimate the explosive root of each bubble",
+                            int seed[0::1] "Random seed (0: none)",
+                            bool plot1[1] "Plot each series with its test",
+                            bool plot2[0] "Plot the bubbles of all series on one timeline")
+    strings T = defarray("psy", "time", "kernel", "sbz", "sign", "common")
+    matrix L = {0.90, 0.95, 0.99}
+    bundle o = _(test = T[test], draws = draws, level = L[level], min_length = minlen)
+    if test == 1
+        o.lags = nlag
+        o.crit = crit == 2 ? "wild" : (crit == 3 ? "table" : "mc")
+        o.panel = pan
+    elif nlag > 0 || crit > 1 || pan
+        print "Note: lags, the choice of critical values and the panel test apply to the standard test only."
+    endif
+    if seed > 0
+        o.seed = seed
+    endif
+    list todo = Y
+    if exists(who)
+        strings sv = strvals(who)
+        if $datatype == 3 && nelem(sv) > 0
+            todo += who
+        else
+            print "Note: the names of the units must be a series of text in a panel; left out."
+        endif
+    endif
+    bundle b = exuber(todo, o)
+    if roots
+        b.roots = exuber_root_table(b, 0.95)
+    endif
+    if plot1
+        exuber_plot(b, "display")
+    endif
+    if plot2 || (pan && test == 1)
+        exuber_plot(b, "display", _(what = plot2 ? "timeline" : "panel"))
+        if plot2 && pan && test == 1
+            exuber_plot(b, "display", _(what = "panel"))
+        endif
+    endif
+    print "For real-time monitoring, other dating methods, more tests, pairs of"
+    print "series and simulators see the help: exuber_monitor(), exuber_dates(),"
+    print "exuber_test(), exuber_pair() and exuber_sim()."
+    return b
+end function

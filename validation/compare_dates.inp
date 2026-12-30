@@ -1,0 +1,73 @@
+# Bubble dates from the same critical values: this package and exuber in R.
+# Before running, set gretl's working directory to this folder (File, Working directory).
+set verbose off
+include ../source/exuber.inp
+string DIR = "reference/"
+matrix RES = {0,0}
+function void chk (string what, matrix a, matrix ref, matrix *RES)
+    scalar bad = 1
+    if rows(a) == rows(ref) && cols(a) == cols(ref)
+        bad = maxc(maxr(abs(misszero(a) - misszero(ref)))) > 1e-9 || sumc(sumr(!ok(a) .!= !ok(ref))) > 0
+    endif
+    RES[1] += 1
+    RES[2] += bad
+    printf "  %s %-16s %d rows\n", bad ? "**" : "ok", what, rows(ref)
+    if bad
+        print a ref
+    endif
+end function
+loop foreach s A B
+    matrix X = mread(sprintf("%sX_$s.mat", DIR))
+    scalar N = cols(X)
+    loop foreach cu TRUE FALSE
+        scalar T = "$cu" == "TRUE" ? rows(X) : exuber_rint(0.52*rows(X))
+        matrix cv = mread(sprintf("%sdcv$cu_$s.mat", DIR))
+        matrix cs = mread(sprintf("%sdcvs$cu_$s.mat", DIR))
+        loop foreach md 0 5
+            loop foreach op gsadf sadf
+                matrix out = {}
+                loop j=1..N
+                    bundle zr = exuber_path(X[1:T,j], "psy", 0, 0, "", 0)
+                    scalar g = "$op" == "gsadf"
+                    matrix E = {}
+                    if (g ? zr.gsadf >= cv[2,1] : zr.sadf >= cv[2,2])
+                        E = exuber_episodes(g ? zr.bsadf : zr.badf, g ? cs[,2] : -0.08*ones(rows(cs),1), zr.minw, $md, X[1:T,j])
+                    endif
+                    if rows(E) > 0
+                        out |= j*ones(rows(E),1) ~ E
+                    endif
+                endloop
+                if rows(out) == 0
+                    out = zeros(1,7)
+                endif
+                chk("ds$op$md$cu", out, mread(sprintf("%sds$op$md$cu_$s.mat", DIR)), &RES)
+            endloop
+        endloop
+        matrix out = {}
+        loop j=1..N
+            bundle zr = exuber_path(X[1:T,j], "psy", 0, 0, "", 0)
+            matrix E = exuber_episodes_svadf(zr.badf, zr.minw, 0, X[1:T,j])
+            if rows(E) > 0
+                out |= j ~ E
+            endif
+        endloop
+        chk("dssv$cu", rows(out) > 0 ? out : zeros(1,7), mread(sprintf("%sdssv$cu_$s.mat", DIR)), &RES)
+    endloop
+    T = rows(X)
+    matrix wc = mread(sprintf("%swcv_$s.mat", DIR))
+    matrix out = {}
+    loop j=1..N
+        matrix cs = mread(sprintf("%swcvs%d_$s.mat", DIR, j))
+        bundle zr = exuber_path(X[,j], "psy", 0, 0, "", 0)
+        matrix E = {}
+        if zr.gsadf >= wc[j,2]
+            E = exuber_episodes(zr.bsadf, cs[,2], zr.minw, round(log(T)), X[,j])
+        endif
+        matrix f = exuber_hlw(X[,j], E, 0.1, 3)
+        if rows(f) > 0
+            out |= j*ones(rows(f),1) ~ f
+        endif
+    endloop
+    chk("hlw", out, mread(sprintf("%shlw_$s.mat", DIR)), &RES)
+endloop
+printf "%d comparisons, %d different\n", RES[1], RES[2]

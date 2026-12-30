@@ -1,0 +1,35 @@
+# Simulated critical values: this package and, below each line, exuber in R.
+# The two use different random numbers, so they agree up to simulation noise.
+# Before running, set gretl's working directory to this folder (File, Working directory).
+set verbose off
+include ../source/exuber.inp
+set seed 7
+matrix XB = mread("reference/X_B.mat")
+matrix XA = mread("reference/X_A.mat")
+matrix ref = mread("reference/null_R.mat")
+matrix y = XB[,3]
+function void one (string nm, bundle c, matrix ref)
+   printf "%-8s sadf %6.3f %6.3f %6.3f  gsadf %6.3f %6.3f %6.3f\n", nm, c.stat[2,1], c.stat[2,2], c.stat[2,3], c.stat[3,1], c.stat[3,2], c.stat[3,3]
+   printf "     (R)      %6.3f %6.3f %6.3f        %6.3f %6.3f %6.3f\n", ref[1], ref[2], ref[3], ref[4], ref[5], ref[6]
+end function
+bundle ra = exuber_path(XA[,1], "psy", 0, 0, "", 0)
+one("mc0", exuber_cv_series(XA[,1], ra, "psy", "mc", 4000, "normal", "fixed", 0, 0, 1, 0), ref[1,])
+ra = exuber_path(XA[,1], "psy", 0, 2, "", 0)
+one("mc2", exuber_cv_series(XA[,1], ra, "psy", "mc", 4000, "normal", "fixed", 0, 0, 1, 0), ref[2,])
+scalar rw = 2
+loop foreach t time sign signdm
+  rw++
+  ra = exuber_path(XA[,1], "$t", 0, 0, "", 0)
+  one("$t", exuber_cv_series(XA[,1], ra, "$t", "mc", 4000, "normal", "fixed", 0, 0, 1, 0), ref[rw,])
+endloop
+ra = exuber_path(y, "psy", 0, 0, "", 0)
+one("wild", exuber_cv_series(y, ra, "psy", "wild", 4000, "normal", "fixed", 0, 0, 1, 0), ref[6,])
+one("wildps", exuber_cv_series(y, ra, "psy", "wildps", 4000, "normal", "fixed", 0, 0, 1, 0), ref[7,])
+ra = exuber_path(y, "sbz", 0, 0, "", 0)
+one("sbz", exuber_cv_series(y, ra, "sbz", "wild", 2000, "normal", "fixed", 0, 0, 1, 0), ref[8,])
+one("common", exuber_cv_common(120, 5, exuber_minwin(120), 2000, 0), ref[9,])
+bundle c = exuber_cv_panel(XA, defarray("a","b","c","d","e"), exuber_minwin(120), 1, 2000, 0)
+printf "panel  %.3f %.3f %.3f\n", c.stat[1], c.stat[2], c.stat[3]
+eval mread("reference/sb_R.mat")'
+matrix q = mread("reference/sbs_R.mat")
+printf "panel path: mean abs diff at 95%% %.3f\n", meanc(abs(c.bsadf[,2] - q[,2]))

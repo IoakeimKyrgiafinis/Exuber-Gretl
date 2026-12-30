@@ -1,0 +1,547 @@
+# Unusual data and every option, plot and error message of exuber.
+# Each line should end in "ok".
+set verbose off
+include exuber.gfn
+string PLOT = "exuber_stress.png"
+
+function void expect_error (string what, scalar err)
+    printf "error caught: %-46s %s\n", what, err ? "ok" : "** NOT CAUGHT **"
+end function
+function void says (string what, scalar good)
+    printf "%-60s %s\n", what, good ? "ok" : "** FAILED **"
+end function
+
+# ---- data types ----
+nulldata 200 --preserve
+setobs 12 2001:01
+set seed 3
+series y = exuber_sim("psy1", 200)
+series z = 50 + cum(normal())
+bundle b = exuber(y, _(draws = 99, verbose = 0))
+says("monthly data", b.lab[14] == "2002:02")
+smpl 2005:01 2015:12
+b = exuber(y, _(draws = 99, verbose = 0))
+says("restricted sample", b.lab[1] == "2005:01" && nelem(b.lab) == 132)
+smpl full
+series u = y
+u[1] = NA
+u[2] = NA
+u[200] = NA
+list L = u z
+b = exuber(L, _(draws = 99, verbose = 0))
+says("missing values at the ends", b.S[1].t0 == 2 && rows(b.S[1].y) == 197)
+catch exuber(L, _(draws = 99, panel = 1, verbose = 0))
+expect_error("panel test with unequal dates", $error)
+series v = y
+v[50] = NA
+catch exuber(v, _(draws = 99, verbose = 0))
+expect_error("missing value inside the sample", $error)
+series k = 5
+catch exuber(k, _(draws = 99, verbose = 0))
+expect_error("constant series", $error)
+matrix ab = exuber(y, _(draws = 19, verbose = 0)).S[1].stat
+matrix ac = exuber(y, _(draws = 19, verbose = 0, window = 40)).S[1].stat
+says("own window length", ab[1] != 0 && ac[3] <= ab[3])
+# adding a constant or changing the units must not matter
+series y2 = 1000 + 3*y
+says("level and units do not matter", maxr(abs(ab - exuber(y2, _(draws = 19, verbose = 0)).S[1].stat)) < 1e-8)
+# the ADF statistic is gretl's own
+adf 0 y --c --quiet
+says("ADF equals gretl's adf command", abs(ab[1] - $test) < 1e-9)
+adf 2 y --c --quiet
+says("the same with 2 lags", abs(exuber(y, _(draws = 19, lags = 2, verbose = 0)).S[1].stat[1] - $test) < 1e-9)
+# same seed, same critical values
+matrix s1 = exuber(y, _(draws = 99, seed = 5, verbose = 0)).S[1].cv
+matrix s2 = exuber(y, _(draws = 99, seed = 5, verbose = 0)).S[1].cv
+says("same seed, same critical values", maxc(maxr(abs(s1-s2))) == 0)
+
+# ---- panel data ----
+matrix P = exuber_sim("common", 60, _(series = 4, seed = 2))
+nulldata 240 --preserve
+setobs 60 1:1 --stacked-time-series
+setobs 4 1990:1 --panel-time
+series h = vec(P)
+b = exuber(h, _(draws = 49, panel = 1, seed = 1, verbose = 0))
+says("panel data: units as series, dates", b.N == 4 && b.lab[6] == "1991:2")
+matrix p1 = b.P.cv
+nulldata 60 --preserve
+setobs 4 1990:1
+series h1 = P[,1]
+series h2 = P[,2]
+series h3 = P[,3]
+series h4 = P[,4]
+list H = h1 h2 h3 h4
+b = exuber(H, _(draws = 49, panel = 1, seed = 1, verbose = 0))
+says("panel data and a list give the same panel test", maxr(abs(p1 - b.P.cv)) == 0)
+b = exuber(H, _(draws = 49, panel = 1, seed = 1, verbose = 0, lags = 3, lag_select = "bic"))
+says("lag chosen by BIC in the panel", b.P.lags <= 3)
+
+# ---- daily and undated data ----
+nulldata 300 --preserve
+setobs 5 2019-01-01
+series d = exuber_sim("evans", 300, _(seed = 5))
+b = exuber(d, _(draws = 49, verbose = 0))
+says("daily data", b.lab[1] == "2019-01-01" && abs(b.x[1] - 2019) < 0.01)
+exuber_plot(b, PLOT)
+nulldata 80 --preserve
+series cross = normal()
+catch exuber(cross, _(draws = 49))
+expect_error("undated data", $error)
+
+# ---- every option ----
+nulldata 120 --preserve
+setobs 1 1900
+set seed 11
+series a = exuber_sim("ps1", 120)
+series c = exuber_sim("psy2", 120)
+list A = a c
+loop foreach t psy time kernel sbz sign signdm common
+    b = exuber(A, _(test = "$t", draws = 39, verbose = 0))
+    says("test = $t", nelem(b.S) == ("$t" == "common" ? 1 : 2))
+    exuber_plot(b, PLOT)
+    exuber_plot(b, PLOT, _(what = "timeline"))
+    exuber_plot(b, PLOT, _(what = "null", series = 1))
+    exuber_print(b)
+endloop
+loop foreach t mc wild wildps
+    b = exuber(A, _(crit = "$t", lags = 1, draws = 39, verbose = 0))
+    says("crit = $t with a lag", rows(b.S[1].bsadf_cv) == rows(b.S[1].bsadf))
+endloop
+loop foreach t rademacher skewed
+    b = exuber(A, _(crit = "wild", multiplier = "$t", draws = 39, verbose = 0))
+    says("multiplier = $t", b.S[1].cv[3,2] > 0)
+endloop
+loop foreach t sadf svadf
+    b = exuber(A, _(date_by = "$t", draws = 39, verbose = 0))
+    says("date_by = $t", 1)
+    exuber_plot(b, PLOT, _(separate = 1))
+endloop
+loop foreach t 0.90 0.99
+    b = exuber(A, _(level = $t, draws = 99, verbose = 0))
+    says("level = $t", b.level == $t)
+endloop
+loop foreach t time kernel sbz
+    b = exuber(A, _(test = "$t", kernel = "$t" == "time" ? "gaussian" : "uniform", bandwidth = 0.1, draws = 39, verbose = 0))
+    says("other kernel and bandwidth, $t", ok(b.S[1].stat[3]))
+endloop
+loop foreach t lbi quantile ssu gssu cs gcs cssq gcssq union root root_cauchy
+    b = exuber_test(A, _(method = "$t", draws = 39, verbose = 0))
+    exuber_plot(b, PLOT)
+    exuber_print(b)
+    says("exuber_test: $t", rows(b.results) == 2)
+endloop
+loop foreach t hls hlw pdc knp recovery
+    b = exuber_dates(A, _(method = "$t", draws = 49, verbose = 0))
+    exuber_plot(b, PLOT)
+    exuber_print(b)
+    says("exuber_dates: $t", rows(b.dates) >= 2)
+endloop
+b = exuber_dates(A, _(method = "pdc", regimes = 4, volatility = 1, verbose = 0))
+says("exuber_dates: pdc, 4 regimes, volatility", ok(b.dates[1,4]))
+b = exuber_dates(A, _(method = "knp", breaks = 4, verbose = 0))
+exuber_plot(b, PLOT, _(separate = 1))
+says("exuber_dates: knp, two bubbles", rows(b.dates) == 4)
+loop foreach t bootstrap kurozumi fluc cusum cusumv lbi qpwy
+    b = exuber_monitor(A, _(method = "$t", train = 40, draws = 49, verbose = 0))
+    exuber_plot(b, PLOT)
+    exuber_print(b)
+    says("exuber_monitor: $t", rows(b.alarm) == 2)
+endloop
+b = exuber_monitor(A, _(method = "kurozumi", s0 = 0.4, verbose = 0))
+says("exuber_monitor: kurozumi with s0", rows(b.S[1].bound) == 60)
+b = exuber_monitor(A, _(method = "cusum", boundary = "finite", level = 0.99, verbose = 0))
+says("exuber_monitor: cusum, finite boundary", b.S[1].bvalue > 0)
+b = exuber_monitor(a, _(method = "qpwy", boundary = "bootstrap", draws = 19, verbose = 0))
+says("exuber_monitor: qpwy, bootstrap boundary", b.S[1].bvalue > 0)
+b = exuber_monitor(a, _(method = "qpsy", draws = 19, verbose = 0))
+says("exuber_monitor: qpsy", b.N == 1)
+b = exuber_monitor(A, _(method = "lbi", cbar = 2, level = 0.90, verbose = 0))
+says("exuber_monitor: lbi, weighted", b.N == 2)
+loop foreach t cobubble contagion
+    b = exuber_pair(a, c, _(method = "$t", draws = 49, verbose = 0))
+    exuber_plot(b, PLOT)
+    exuber_print(b)
+    says("exuber_pair: $t", b.kind == "pair")
+endloop
+b = exuber_pair(a, c, _(lead_lag = 2, draws = 49, verbose = 0))
+says("exuber_pair: given lag", b.lag == 2)
+loop foreach t psy1 psy2 ps1 ps2 blanchard rotermann evans dividend common coexplosive tree mar markov false
+    matrix m = exuber_sim("$t", 100, _(seed = 1))
+    says("exuber_sim: $t", rows(m) == 100 && maxc(abs(misszero(m[,1]))) > 0)
+endloop
+loop foreach t normal t skewt garch break cir sv long
+    matrix m = exuber_sim("psy1", 100, _(seed = 1, innov = "$t"))
+    says("exuber_sim: shocks $t", rows(m) == 100 && sumc(!ok(m)) == 0)
+endloop
+b = exuber_gui(A, null, 1, 1, 1, 99, 2, 3, 1, 1, 9, 0, 0)
+bundle b2 = exuber(A, _(lags = 1, draws = 99, min_length = 3, panel = 1, seed = 9, verbose = 0))
+says("the dialog gives the results of exuber()", maxr(abs(b.S[2].cv[3,] - b2.S[2].cv[3,])) == 0 && b.P.pval == b2.P.pval)
+matrix e1 = b2.S[1].episodes
+series dum = exuber_dummy(b2, 1)
+says("exuber_dummy counts the explosive periods", sum(dum) == (rows(e1) > 0 ? sumc(e1[,4]) : 0))
+# seven series: two windows for the dates
+list S7 = null
+loop i=1..7
+    series q$i = exuber_sim("ps1", 120)
+    S7 += q$i
+endloop
+b = exuber_dates(S7, _(verbose = 0))
+exuber_plot(b, PLOT)
+says("seven series", b.N == 7)
+
+# ---- mistakes ----
+catch exuber(A, _(drws = 99))
+expect_error("misspelt option", $error)
+catch exuber(A, _(test = "gsadf"))
+expect_error("unknown test", $error)
+catch exuber(A, _(draws = "many"))
+expect_error("text instead of a number", $error)
+catch exuber(A, _(draws = 5))
+expect_error("too few draws", $error)
+catch exuber(A, _(level = 0.8))
+expect_error("level not tabulated", $error)
+catch exuber(A, _(test = "sign", lags = 1))
+expect_error("lags with a sign test", $error)
+catch exuber(A, _(test = "sbz", crit = "mc"))
+expect_error("sbz without the wild bootstrap", $error)
+catch exuber(a, _(panel = 1))
+expect_error("panel test with one series", $error)
+catch exuber(A, _(window = 118))
+expect_error("window too long", $error)
+catch exuber_monitor(A, _(train = 10))
+expect_error("training sample too short", $error)
+catch exuber_monitor(A, _(method = "cusum", level = 0.99))
+expect_error("cusum: asymptotic boundary at 99%", $error)
+catch exuber_dates(A, _(method = "psy"))
+expect_error("unknown dating method", $error)
+catch exuber_sim("bubble", 100)
+expect_error("unknown simulator", $error)
+catch exuber_sim("psy1", 100, _(slope = 2))
+expect_error("unknown simulator parameter", $error)
+catch exuber_plot(b, PLOT, _(what = "panel"))
+expect_error("panel plot of another result", $error)
+
+# ---- awkward data ----
+nulldata 120 --preserve
+setobs 12 2001:01
+set seed 8
+series y = exuber_sim("psy1", 120)
+# hyperinflation: 26 orders of magnitude, against a direct regression
+series hyp = exp(cum(0.02 + 0.6*(time>70) + 0.02*normal()))
+function scalar direct (const matrix y, int a, int e)
+    # t-ratio by QR on centred data for the window of pairs a..e
+    matrix d = y[a+1:e+1] - y[a:e]
+    matrix x = y[a:e] .- meanc(y[a:e])
+    matrix sc = maxc(abs(x))
+    x = x ./ sc
+    matrix u = {}
+    matrix V = {}
+    matrix b = mols(d, ones(e-a+1,1) ~ x, &u)
+    scalar s2 = sumc(u.^2) / (e-a-1)
+    return b[2] / sqrt(s2 / sumc(x.^2))
+end function
+matrix m = {hyp}
+scalar best = -1e300
+loop e=20..119
+    loop a=1..e-19
+        best = xmax(best, direct(m, a, e))
+    endloop
+endloop
+b = exuber(hyp, _(draws = 19, verbose = 0))
+says("hyperinflation: GSADF equals direct regressions", abs(b.S[1].stat[3]/best - 1) < 1e-7)
+series flat = (time < 60) ? 5 : y
+b = exuber(flat, _(draws = 49, lags = 1, verbose = 0))
+says("a flat first half", ok(b.S[1].stat[3]) && ok(b.S[1].cv[3,2]))
+loop foreach t wild wildps
+    b = exuber(flat, _(draws = 49, crit = "$t", lags = 1, verbose = 0))
+    says("a flat first half, crit = $t", ok(b.S[1].pval[3]))
+endloop
+series steps = floor(cum(uniform() > 0.9) + 1)
+b = exuber(steps, _(draws = 49, lags = 1, verbose = 0))
+says("a step series", ok(b.S[1].stat[3]))
+series grow = 100*1.02^time
+b = exuber(grow, _(draws = 49, verbose = 0))
+says("exact exponential growth rejects", b.S[1].reject == 1)
+series line = 3 + 0.5*time
+catch exuber(line, _(draws = 49, verbose = 0))
+expect_error("exact straight line", $error)
+series tenth = 0.1
+catch exuber(tenth, _(draws = 49, verbose = 0))
+expect_error("constant 0.1", $error)
+series spike = normal()
+spike[60] = 1e7
+b = exuber(spike, _(draws = 49, crit = "wild", verbose = 0))
+says("one huge outlier", ok(b.S[1].stat[3]))
+series fall = 200 - time + 0.1*normal()
+b = exuber_dates(fall, _(verbose = 0))
+says("falling series: no dates invented", !ok(b.dates[1,2]))
+
+# ---- the dummy keeps its dates when the sample changes ----
+smpl 2003:01 2009:12
+b = exuber(y, _(draws = 99, seed = 1, verbose = 0, min_length = 3))
+series d1 = exuber_dummy(b)
+smpl full
+series d2 = exuber_dummy(b)
+says("dummy after the sample changed", max(abs(d1-d2)) == 0 && sum(d2) == sumc(b.S[1].episodes[,4]))
+says("dummy missing outside the tested dates", missing(d2[1]) && d2[30] == 0)
+
+# ---- panels: names, subsets, gaps ----
+matrix P = exuber_sim("common", 60, _(series = 5, seed = 2))
+nulldata 300 --preserve
+setobs 60 1:1 --stacked-time-series
+setobs 4 1990:1 --panel-time
+series h = vec(P)
+strings C = defarray("S&P 500", "Ελλάδα", "Ισπανία", "Côte d'Ivoire", "House_price")
+series country = $unit
+stringify(country, C)
+list L = h country
+bundle a0 = exuber(L, _(draws = 49, seed = 1, verbose = 0))
+says("units named by a series of text", a0.S[2].name == "Ελλάδα")
+series da = exuber_dummy(a0)
+exuber_plot(a0, PLOT)
+exuber_plot(a0, PLOT, _(what = "timeline"))
+smpl $unit != 3 --restrict
+b = exuber(L, _(draws = 49, seed = 1, verbose = 0))
+says("names follow the units that are left", b.S[3].name == "Côte d'Ivoire" && b.S[3].stat[3] == a0.S[4].stat[3])
+smpl full
+smpl 2 4 --unit
+b = exuber(L, _(draws = 49, seed = 1, verbose = 0))
+says("some units only: dates and names", b.lab[1] == "1990:1" && b.S[1].name == "Ελλάδα")
+series db = exuber_dummy(b)
+says("panel dummy", max(abs(da-db)) == 0)
+smpl full
+catch exuber_dummy(b)
+expect_error("panel dummy with another sample", $error)
+series tt = time
+series h2 = ($unit == 2 && tt <= 10) ? NA : h
+list L2 = h2 country
+b = exuber(L2, _(draws = 49, verbose = 0))
+says("a unit that starts later", b.S[2].t0 == 10 && rows(b.S[2].y) == 50)
+b = exuber_gui(h, country, 1, 0, 1, 99, 2, 0, 1, 1, 1, 0, 0)
+says("the dialog with a named panel", b.N == 5 && b.S[5].name == "House_price")
+
+# ---- date labels ----
+nulldata 100 --preserve
+setobs 1 1 --time-series
+series y = exuber_sim("psy1", 100, _(seed = 3))
+strings M = array(100)
+loop i=1..100
+    M[i] = sprintf("%dM%02d", 2001+floor((i-1)/12), 1+(i-1)%12)
+endloop
+markers --from-array=M
+b = exuber(y, _(draws = 49, verbose = 0))
+exuber_plot(b, PLOT)
+says("own date labels such as 2001M01", b.lab[13] == "2002M01" && minc(b.x[2:100] - b.x[1:99]) > 0)
+nulldata 60 --preserve
+setobs 7 2024-01-01
+series y = exuber_sim("psy1", 60, _(seed = 3))
+b = exuber(y, _(draws = 49, verbose = 0))
+exuber_plot(b, PLOT)
+says("two months of daily data", b.xkind == 2 && b.lab[60] == "2024-02-29")
+
+# ---- more mistakes ----
+series z = 50 + cum(normal())
+catch exuber(y, _(window = 2))
+expect_error("window of two observations", $error)
+catch exuber(y, _(lags = 12))
+expect_error("more lags than the window allows", $error)
+catch exuber(y, _(level = NA))
+expect_error("missing option value", $error)
+catch exuber_dummy(b, 3)
+expect_error("dummy of a series that is not there", $error)
+catch exuber_plot(b, PLOT, _(series = 9))
+expect_error("plot of a series that is not there", $error)
+catch exuber_plot(b, "plot.jpg")
+expect_error("file type that gretl cannot draw", $error)
+bundle other = _(a = 1)
+catch exuber_plot(other, PLOT)
+expect_error("bundle from somewhere else", $error)
+catch exuber_monitor(y, _(train = 30.5))
+expect_error("training sample of 30.5 observations", $error)
+catch exuber_monitor(y, _(window = -5))
+expect_error("negative window", $error)
+catch exuber_pair(y, 2*y)
+expect_error("exact linear function", $error)
+catch exuber_pair(y, z, _(lead_lag = 55))
+expect_error("lag that leaves too few observations", $error)
+catch exuber_pair(y, z, _(method = "contagion", window = 2))
+expect_error("contagion window too short", $error)
+catch exuber_dates(y, _(method = "knp", breaks = 10, trim = 0.3))
+expect_error("more breaks than fit", $error)
+catch exuber_test(y, _(method = "gssu", window = 3))
+expect_error("gssu window too short", $error)
+catch exuber_sim("psy1", 100, _(start = 80, end = 60))
+expect_error("bubble that ends before it starts", $error)
+catch exuber_sim("mar", 100, _(phi = 1.2))
+expect_error("simulator parameter out of range", $error)
+matrix lp = exuber_sim("dividend", 200, _(log = 1, seed = 1))
+says("log dividends give positive prices", minc(lp) > 0)
+# ---- critical values without data, and ready-made ones ----
+nulldata 120 --preserve
+setobs 12 2000:01
+set seed 8
+series y = exuber_sim("psy1", 120, _(seed = 11))
+series z = 50 + cum(normal())
+list L = y z
+bundle a = exuber(L, _(draws = 199, seed = 4, verbose = 0))
+bundle c = exuber_critical(120, _(draws = 199, seed = 4, verbose = 0))
+says("critical values without data are the same", maxc(maxr(abs(a.S[1].cv - c.stat))) == 0)
+says("and so is their sequence", maxc(maxr(abs(a.S[1].bsadf_cv - c.bsadf))) == 0)
+c = exuber_critical(120, _(draws = 1999, seed = 4, verbose = 0))
+loop L0=0..4
+    bundle tab = exuber_critical(120, _(crit = "table", lags = L0, verbose = 0))
+    says(sprintf("ready-made table, %d lags", L0), rows(tab.bsadf) == 120-tab.minw-L0 && sumc(sumr(ok(tab.bsadf))) == 3*rows(tab.bsadf))
+    says("  its values rise with the level", minc(tab.stat[,2] - tab.stat[,1]) > 0 && minc(tab.stat[,3] - tab.stat[,2]) > 0)
+    if L0 == 0
+        says("  and are close to simulated ones", maxc(maxr(abs(tab.stat[,1:2] - c.stat[,1:2]))) < 0.15)
+    endif
+endloop
+loop foreach t time sign signdm common
+    c = exuber_critical(60, _(test = "$t", draws = 49, nseries = 3, verbose = 0))
+    says("critical values for test = $t", rows(c.stat) == 3 && ok(c.stat[3,3]))
+endloop
+b = exuber(L, _(crit = "table", verbose = 0))
+says("test with ready-made values", b.S[1].cv[3,2] > 1.5 && b.S[1].cv[3,2] < 2.5 && !ok(b.S[1].pval[3]))
+catch exuber(L, _(crit = "table", window = 40))
+expect_error("table with a window of its own", $error)
+catch exuber(L, _(crit = "table", lags = 5))
+expect_error("table with 5 lags", $error)
+catch exuber(L, _(test = "sign", crit = "table"))
+expect_error("table for another test", $error)
+catch exuber_critical(5000, _(crit = "table"))
+expect_error("table for 5000 observations", $error)
+catch exuber_critical(20, _(window = 18))
+expect_error("critical values, window too long", $error)
+
+# ---- bootstrap over a fixed number of observations ----
+b = exuber(L, _(crit = "wildps", tb = 60, lags = 1, draws = 99, seed = 1, verbose = 0))
+matrix cv = b.S[2].bsadf_cv
+says("tb: same critical value at every date", maxc(maxc(cv)' - minc(cv)') == 0 && cv[1,2] == b.S[2].cv[3,2])
+b = exuber(L, _(crit = "wildps", tb = -1, draws = 99, seed = 1, verbose = 0))
+says("tb = -1", b.tb == -1)
+catch exuber(L, _(crit = "wildps", tb = 15))
+expect_error("tb shorter than the smallest window", $error)
+catch exuber(L, _(crit = "wildps", tb = 500))
+expect_error("tb longer than the sample", $error)
+
+# ---- the same test read again ----
+b = exuber(L, _(draws = 199, seed = 4, verbose = 0))
+bundle r = exuber_redate(b, _(level = 0.9, min_length = 4, verbose = 0))
+a = exuber(L, _(draws = 199, seed = 4, level = 0.9, min_length = 4, verbose = 0))
+says("redate equals a new test", rows(r.S[1].episodes) == rows(a.S[1].episodes) && maxc(maxr(abs(r.S[1].episodes - a.S[1].episodes))) == 0)
+r = exuber_redate(b, _(date_by = "sadf", verbose = 0))
+a = exuber(L, _(draws = 199, seed = 4, date_by = "sadf", verbose = 0))
+says("redate by SADF", rows(r.S[1].episodes) == rows(a.S[1].episodes) && rows(r.S[2].episodes) == rows(a.S[2].episodes))
+r = exuber_redate(b, _(date_by = "svadf", verbose = 0))
+says("redate by svadf", r.date_by == "svadf")
+catch exuber_redate(b, _(draws = 99))
+expect_error("redate with an option of the simulation", $error)
+
+# ---- sequences as series ----
+series seq1 = exuber_series(b, "bsadf", 1)
+series seq2 = exuber_series(b, "bsadf_cv", 1)
+series seq3 = exuber_series(b, "above", 1)
+says("BSADF as a series", max(seq1) == b.S[1].stat[3] && nobs(seq1) == 120-b.S[1].minw)
+says("statistic minus critical value", max(abs(seq1 - seq2 - seq3)) < 1e-12)
+series dum1 = exuber_series(b, "bubble", 1)
+series dum2 = exuber_dummy(b, 1)
+says("dummy in two ways", sum(dum1 != dum2) == 0 && nobs(dum1) == 120)
+says("inside a bubble the statistic is above", sum(dum1 == 1 && seq3 < 0) == 0)
+smpl 2003:01 2005:12
+series seq4 = exuber_series(b, "bsadf", 1)
+says("in a shorter sample", max(abs(seq4 - seq1)) == 0)
+smpl full
+b = exuber(L, _(panel = 1, draws = 49, seed = 4, verbose = 0))
+seq1 = exuber_series(b, "panel")
+says("panel statistic as a series", max(seq1) == b.P.stat)
+seq1 = exuber_series(b, "panel_bubble")
+seq1 = exuber_series(b, "panel_cv")
+b = exuber(L, _(test = "common", draws = 49, seed = 4, verbose = 0))
+seq1 = exuber_series(b, "component", 1)
+seq2 = exuber_series(b, "component", 2)
+says("principal components", abs(corr(seq1, seq2)) < 1e-10 && abs(sumc(b.shares) - 1) < 1e-12)
+b = exuber_monitor(y, _(method = "cusum", b_alpha = 1, verbose = 0))
+seq1 = exuber_series(b, "statistic")
+seq2 = exuber_series(b, "boundary")
+seq3 = exuber_series(b, "alarm")
+says("monitoring as series", nobs(seq1) > 0 && nobs(seq2) > 0 && nobs(seq3) == 120)
+b = exuber_test(L, _(method = "gcs", verbose = 0))
+seq1 = exuber_series(b, "statistic", 2)
+says("CUSUM path as a series", abs(max(seq1) - b.results[2,1]) < 1e-12)
+catch series seq1 = exuber_series(b, "bsadf", 2)
+expect_error("sequence that the result does not have", $error)
+b = exuber_test(L, _(method = "lbi", verbose = 0))
+catch series seq1 = exuber_series(b, "statistic", 1)
+expect_error("test without a sequence", $error)
+
+# ---- vectors as options ----
+b = exuber_test(y, _(method = "quantile", tau_grid = {0.3, 0.7}, draws = 49, seed = 1, verbose = 0))
+says("tau_grid", b.results[1,4] == 0.3 || b.results[1,4] == 0.7)
+b = exuber_test(y, _(method = "quantile", tau_grid = 0.4, draws = 49, seed = 1, verbose = 0))
+says("one number for a vector", b.results[1,4] == 0.4)
+b = exuber_pair(y, z, _(method = "contagion", r_grid = seq(10,20)/20, verbose = 0))
+says("r_grid", rows(b.coef) == 11)
+b = exuber_test(y, _(method = "lbi", level = 0.975, verbose = 0))
+says("level 0.975 for a test with a formula", abs(b.results[1,2] - invcdf(z, 0.975)) < 1e-12)
+catch exuber_test(y, _(method = "ssu", level = 0.975))
+expect_error("level that is not in the table", $error)
+catch exuber_test(y, _(method = "quantile", tau_grid = {0.5, 1.5}))
+expect_error("quantile above 1", $error)
+catch exuber_test(y, _(method = "quantile", tau_grid = "a"))
+expect_error("text for a vector", $error)
+catch exuber_pair(y, z, _(method = "contagion", r_grid = 0.5))
+expect_error("r_grid with one value", $error)
+
+# ---- simulators with the user's own shocks ----
+matrix shock = 6.79 * mnormal(119, 1)
+matrix sim0 = exuber_sim("psy1", 120, _(shocks = shock))
+matrix sim1 = exuber_sim("psy1", 120, _(shocks = shock, shift_dates = {20}, shift_sizes = {30}))
+says("level shift", maxc(abs(sim1[1:19] - sim0[1:19])) == 0 && abs(sim1[20] - sim0[20] - 30) < 1e-9)
+sim1 = exuber_sim("psy1", 120, _(shocks = shock, coef_noise = zeros(119,1)))
+says("a random root without noise is a fixed root", maxc(abs(sim1 - sim0)) == 0)
+loop foreach t psy2 ps1 ps2
+    sim1 = exuber_sim("$t", 120, _(shocks = shock))
+    # before the bubble: a random walk (with drift in ps1 and ps2) of these shocks
+    says("own shocks in $t", sdc(sim1[2:20] - sim1[1:19] - shock[1:19]) < 1e-9)
+endloop
+loop foreach t normal t skewt garch break cir sv long
+    sim1 = exuber_sim("shocks", 50, _(innov = "$t", seed = 1))
+    says("shocks alone: $t", rows(sim1) == 50 && sumc(ok(sim1)) == 50)
+endloop
+matrix xy = exuber_sim("coexplosive", 120, _(seed = 1, phi_z = 1, z_start = 20, z_end = 40))
+says("a second series with dates of its own", cols(xy) == 2)
+catch exuber_sim("psy1", 120, _(shocks = shock[1:50]))
+expect_error("too few shocks", $error)
+catch exuber_sim("psy1", 120, _(shift_dates = {20, 30}, shift_sizes = 5))
+expect_error("dates and sizes of shifts differ in number", $error)
+catch exuber_sim("psy1", 120, _(shift_dates = 121, shift_sizes = 5))
+expect_error("shift after the last date", $error)
+
+# ---- more plots ----
+b = exuber(L, _(panel = 1, draws = 99, seed = 4, level = 0.9, verbose = 0))
+loop foreach w timeline heatmap roots panel null
+    remove(PLOT)
+    exuber_plot(b, PLOT, _(what = "$w"))
+endloop
+loop foreach w period excess none
+    exuber_plot(b, PLOT, _(shade = "$w", series = 1))
+endloop
+loop foreach w both series test
+    exuber_plot(b, PLOT, _(show = "$w", shade = "excess", series = {1, 2}))
+endloop
+says("timeline, heatmap, roots, filled area", 1)
+r = exuber_redate(b, _(date_by = "svadf", verbose = 0))
+exuber_plot(r, PLOT, _(shade = "excess", series = 1))
+catch exuber_plot(r, PLOT, _(what = "heatmap"))
+expect_error("heatmap without critical values", $error)
+r = exuber(L, _(crit = "table", verbose = 0))
+exuber_plot(r, PLOT, _(series = 1))
+catch exuber_plot(r, PLOT, _(what = "null"))
+expect_error("distribution with ready-made values", $error)
+r = exuber_test(L, _(method = "root", verbose = 0))
+exuber_plot(r, PLOT, _(what = "fit"))
+catch exuber_plot(b, PLOT, _(what = "fit"))
+expect_error("fitted path of a test", $error)
+catch exuber_plot(b, PLOT, _(series = 1.5))
+expect_error("series number 1.5", $error)
+print "done"

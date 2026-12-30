@@ -1,0 +1,106 @@
+# 60 random series of twelve kinds (random walks, bubbles, step series, very
+# large and very small numbers), 30 to 300 observations, 0 to 3 lags: every
+# statistic, date and alarm against exuber in R. The files in the folder
+# random_series were written by compare_random_series.R. Differences above
+# 1e-7 are printed; "NA" for R means that exuber stopped with an error.
+# Before running, set gretl's working directory to this folder (File, Working directory).
+set verbose off
+include ../source/exuber.inp
+string D = "random_series/"
+function void dif (string what, int id, const matrix a, const matrix b, matrix *cnt)
+  loop i=1..rows(a)
+    loop j=1..cols(a)
+      scalar r = 0
+      if ok(a[i,j]) && ok(b[i,j])
+        r = abs(a[i,j]-b[i,j]) / xmax(1,abs(b[i,j]))
+      elif ok(a[i,j]) || ok(b[i,j])
+        r = 99
+      endif
+      cnt[1] += 1
+      if r > 1e-7
+        cnt[2] += 1
+        printf "series %d %-10s row %d col %d: gretl %.10g  R %.10g\n", id, what, i, j, a[i,j], b[i,j]
+      endif
+    endloop
+  endloop
+end function
+function matrix five (const matrix v)
+  matrix r = NA*ones(1,5)
+  loop i=1..xmin(5,nelem(v))
+    r[i] = v[i]
+  endloop
+  return r
+end function
+matrix cnt = {0,0}
+strings tests = defarray("psy","time","kernel","sbz","sign","signdm")
+bundle mo = exuber_defaults("monitor")
+loop i=1..60
+  matrix y = mread(sprintf("%sy%d.mat", D, i))
+  matrix f = mread(sprintf("%sinfo%d.mat", D, i))
+  scalar T = f[1]
+  scalar L = f[2]
+  matrix R = mread(sprintf("%srec%d.mat", D, i))
+  matrix G = zeros(6,3)
+  loop k=1..6
+    bundle p = exuber_path(y, tests[k], 0, k==1 ? L : 0, "", 0)
+    G[k,] = p.adf ~ p.sadf ~ p.gsadf
+    if k == 1
+      matrix Q = mread(sprintf("%sseq%d.mat", D, i))
+      dif("sequence", i, p.badf ~ p.bsadf, Q, &cnt)
+    endif
+  endloop
+  dif("recursive", i, G, R, &cnt)
+  matrix O = mread(sprintf("%soth%d.mat", D, i))
+  matrix H = {}
+  H |= five(maxc(exuber_ssu_path(y, exuber_minwin(T), 0)))
+  H |= five(maxc(exuber_ssu_path(y, floor(T*(-0.004 + 2.24/sqrt(T))), 1)))
+  loop foreach s cs gcs cssq gcssq
+    matrix pp = exuber_cusum_path(y, "$s")
+    H |= five(cols(pp) == 1 ? maxc(pp) : maxc(pp[,1]) ~ minc(pp[,2]))
+  endloop
+  matrix d = y[2:T]-y[1:T-1]
+  H |= five({(y[T]-y[1])/sqrt(sumc(d.^2))})
+  matrix h = exuber_hls(y, 0.05, {1,1,1,1})
+  matrix hh = h[1] > 0 ? h[1] ~ (h[2]+1) ~ (h[3]>0 ? h[3]+1 : NA) ~ (h[4]>0 ? h[4]+1 : NA) : NA*ones(1,4)
+  H |= five(hh)
+  loop k=3..4
+    loop w=0..1
+      matrix z = exuber_pdc(y, k, 0.05, w, "", 0)
+      H |= five(z)
+    endloop
+  endloop
+  loop w=0..1
+    matrix z = exuber_knp(y, 2, 0.05, 1-w) | (T-1)
+    H |= five({z[1]+1, z[2]+1, exuber_knp_root(y, z[1], z[2])})
+  endloop
+  matrix z = exuber_knp(y, 1, 0.05, 1) | (T-1)
+  H |= five({z[1]+1, NA, exuber_knp_root(y, z[1], z[2])})
+  z = exuber_knp(y, 3, 0.05, 1)
+  if rows(z) > 0
+   z = z | (T-1)
+   H |= five({z[1]+1, z[3]+1, z[2]+1, NA, exuber_knp_root(y, z[1], z[2])})
+  else
+   H |= five({NA})
+  endif
+  bundle o = mo
+  o.method = "kurozumi"
+  o.train = 0.6
+  bundle q = exuber_mon_one(y, "y", o, 2, 0)
+  H |= five(q.alarm ~ maxc(q.stat))
+  o.s0 = 0.4
+  q = exuber_mon_one(y, "y", o, 2, 0)
+  H |= five(q.alarm ~ maxc(q.stat))
+  o.train = 0.5
+  o.method = "cusum"
+  q = exuber_mon_one(y, "y", o, 2, 0)
+  H |= five(q.alarm ~ sumc(abs(q.stat)))
+  o.method = "cusumv"
+  q = exuber_mon_one(y, "y", o, 2, 0)
+  H |= five(q.alarm ~ sumc(abs(q.stat)))
+  o.method = "lbi"
+  o.cbar = 2
+  q = exuber_mon_one(y, "y", o, 2, 0)
+  H |= five(q.alarm ~ sumc(abs(q.stat)))
+  dif("other", i, H, O, &cnt)
+endloop
+printf "values compared: %d, different: %d\n", cnt[1], cnt[2]

@@ -1,0 +1,43 @@
+# The first example on exuber's website, with the data of the R package:
+# five simulated series of 100 months. psy1 has one bubble, psy2 two, evans
+# and blan have bubbles that collapse again and again, div has none.
+#
+# In R:   r <- radf(sim_data_wdate)
+#         summary(r) ; datestamp(r) ; autoplot(r) ; autoplot(datestamp(r))
+set verbose off
+include exuber.gfn
+open sim_data.gdt --frompkg=exuber --quiet
+
+list Y = psy1 psy2 evans div blan
+
+# crit = "table" takes the ready-made critical values, as exuber does
+bundle b = exuber(Y, _(crit = "table"))
+
+# statistics from exuber in R: ADF, SADF, GSADF
+matrix R = {-2.46099799864, 1.94576884644, 5.19047238957; \
+            -2.85795241964, 7.87968951185, 7.87968951185; \
+            -5.83015377542, 5.28337308891, 5.98505014045; \
+            -1.94965569870, 1.11344904041, 1.33542388365; \
+            -5.14573726494, 3.93001302475, 10.95118789481}
+matrix G = {}
+loop i=1..5
+    G |= b.S[i].stat
+endloop
+printf "Largest difference from exuber: %.1e\n", maxc(maxr(abs(G - R)))
+# The dates are those of the website except the start of the first bubble of
+# psy2, 2001:10 here and 2001:11 there: the critical values come from two
+# different simulations.
+
+exuber_plot(b, "display", _(series = 2, shade = "excess"))
+exuber_plot(b, "display", _(what = "timeline"))
+exuber_plot(b, "display", _(what = "heatmap"))
+
+# the same test read again: SADF at the 90% level
+bundle s = exuber_redate(b, _(date_by = "sadf", level = 0.9))
+
+# the statistic, its critical value and the 0/1 dummy as series
+series stat = exuber_series(b, "bsadf", 2)
+series crit95 = exuber_series(b, "bsadf_cv", 2)
+series bubble = exuber_series(b, "bubble", 2)
+smpl 2002:10 2003:06
+print stat crit95 bubble --byobs

@@ -1,0 +1,444 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern,amsmath,amssymb,booktabs,longtable,array,graphicx,enumitem,xcolor,microtype}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage[colorlinks,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usepackage{listings,float,caption}
+\lstset{basicstyle=\ttfamily\small,columns=fullflexible,keepspaces=true,frame=single,framerule=0.3pt,rulecolor=\color{gray!60},xleftmargin=4pt,xrightmargin=4pt,aboveskip=8pt,belowskip=8pt}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{5pt}\setlength{\parindent}{0pt}
+\newcommand{\cmd}[1]{\texttt{#1}}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\title{exuber for gretl\\[4pt]\large Tests, dating and real-time monitoring of bubbles\\version 1.0}
+\author{gretl version: Ioakeim Kyrgiafinis and Theodore Panagiotidis\\[6pt]
+\normalsize after the R package exuber by\\ \normalsize Kostas Vasilopoulos, Efthymios Pavlidis, Enrique Mart\'inez-Garc\'ia and Simon Spavound}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\begin{abstract}\noindent
+This package brings the R package exuber of Kostas Vasilopoulos, Efthymios Pavlidis, Enrique Mart\'inez-Garc\'ia and Simon Spavound \cite{vpm22} to gretl. Its methods, conventions and tabulated constants are theirs. The implementation of the package in gretl is done by Ioakeim Kyrgiafinis and Theodore Panagiotidis. The package looks for explosive behaviour in time series: periods in which a price, an index or a ratio grows so fast that a unit root cannot describe it. It computes the recursive right-tailed unit root tests SADF and GSADF, simulates their critical values, dates the start and the end of every bubble, and monitors a series in real time. It also offers versions that are robust to changing volatility, tests for panels and pairs of series, several alternative tests and dating methods, and simulators.
+\end{abstract}
+
+\tableofcontents
+
+\section{Quick start}
+
+\begin{lstlisting}
+include exuber.gfn
+open djclose.gdt
+dataset compact 12 average
+smpl djclose --no-missing
+bundle b = exuber(djclose, _(min_length = 3, seed = 1))
+exuber_plot(b)
+\end{lstlisting}
+
+This tests the Dow Jones index (monthly averages, 1980--1989) for bubbles and dates them. In gretl 2026b the output is as follows. Other versions draw other random numbers from the same seed, so their critical values differ a little.
+
+\begin{lstlisting}
+             statistic       90%       95%       99%   p-value
+    ADF          0.693    -0.438    -0.002     0.859     0.013
+    SADF         4.547     1.011     1.304     1.822     0.000
+    GSADF        4.614     1.709     2.028     2.569     0.000
+  Explosive periods (95% level, at least 3 observations):
+    start       peak        end             length   direction
+    1983:04     1983:05     1983:07              3   up
+    1986:02     1987:08     1987:10             20   up
+\end{lstlisting}
+
+The GSADF statistic is far above its critical values, so the hypothesis of no bubble is rejected. The main explosive period starts in February 1986 and ends in October 1987, the month of the crash. Figure~\ref{fig:main} shows the plot.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.92\textwidth]{fig_main.pdf}
+\caption{Output of \cmd{exuber\_plot()} for the Dow Jones index}\label{fig:main}
+\end{figure}
+
+\textbf{Data.} Time-series data of any frequency, or panel data. With panel data give one series: each unit is tested as a series of its own. To see the units' names instead of numbers, add the series that holds them to the list, as in \cmd{list L = price country}. Leading and trailing missing values are dropped. Missing values inside the sample are not allowed. A series needs at least 15 observations.
+
+\textbf{Menu.} The entry \textsf{Variable > Unit root tests > Bubble tests (exuber)} opens a dialog for the tests of Sections~\ref{sec:tests} and~\ref{sec:robust}. The entry is available for time series and for panels. With a panel, the optional second field takes the series with the names of the units. Everything else is used from scripts.
+
+\textbf{Options} are given by name, as in \cmd{\_(draws = 1999, lags = 1)}. Anything not named keeps its default, a misspelt name stops with a list of the valid ones, and an option that has no effect in the call is pointed out. \cmd{print exuber\_defaults("test")} shows every option of \cmd{exuber()}. Use \cmd{"single"}, \cmd{"dates"}, \cmd{"monitor"}, \cmd{"pair"}, \cmd{"plot"} or \cmd{"critical"} for the other functions.
+
+\section{The recursive tests: \texttt{exuber()}}\label{sec:tests}
+
+\subsection{Statistics}
+
+For a window that starts at observation $r_1$ and ends at $r_2$, consider the augmented Dickey--Fuller regression
+\begin{equation}\label{eq:adf}
+\Delta y_t=\alpha+\beta y_{t-1}+\sum_{i=1}^{k}\psi_i\,\Delta y_{t-i}+\varepsilon_t ,
+\end{equation}
+and let $\mathrm{ADF}_{r_1}^{r_2}$ be the $t$-ratio of $\beta$. The null is a unit root, $\beta=0$. Unlike the usual test, the alternative is on the right: $\beta>0$, an explosive root. With $r_0$ the smallest window,
+\begin{align}
+\mathrm{SADF}&=\sup_{r_2\ge r_0}\mathrm{ADF}_{1}^{r_2}, \\
+\mathrm{BSADF}_{r_2}&=\sup_{r_1\le r_2-r_0}\mathrm{ADF}_{r_1}^{r_2}, \label{eq:bsadf}\\
+\mathrm{GSADF}&=\sup_{r_2\ge r_0}\mathrm{BSADF}_{r_2}.
+\end{align}
+SADF \cite{pwy11} always starts at the first observation and suits a sample with one bubble. GSADF \cite{psy15} also moves the start of the window, so it can find several bubbles, including one that follows a collapse. The smallest window is $r_0=\lfloor(0.01+1.8/\sqrt T)\,T\rfloor$, as Phillips, Shi and Yu recommend, and the option \cmd{window} replaces it.
+
+\subsection{Critical values}
+
+\cmd{crit = "mc"} (the default) simulates Gaussian random walks of the same length, with the same window and lags. \cmd{crit = "wild"} is the wild bootstrap of \cite{hlst16}, for a series whose variance changes over time: each draw cumulates $w_t\Delta y_t$, where $w_t$ is standard normal, $\pm1$ (\cmd{multiplier = "rademacher"}), or the right-skewed variable of \cite{hafner20} (\cmd{"skewed"}). \cmd{crit = "wildps"} is the bootstrap of \cite{ps20}, which resamples the residuals of an autoregression fitted under the null. Set \cmd{seed} to obtain the same values every time.
+
+\cmd{crit = "table"} reads ready-made values, which takes no time. They come from 5000 random walks for each lag from 0 to 4 and cover up to 4000 observations with the usual smallest window. The R package also has such a table, from its own 2000 random walks. Only the simulated values give $p$-values. \cmd{exuber\_critical(n)} shows the critical values for any sample size without data, for example \cmd{exuber\_critical(250, \_(lags = 1))}.
+
+With \cmd{"wildps"}, the option \cmd{tb} sets the length of the simulated samples. The critical value is then the same at every date, and the chance of a false alarm is controlled over \cmd{tb} observations and not over the whole sample, as \cite{ps20} recommend for monitoring. \cmd{tb = -1} takes the smallest window plus two years.
+
+Which one to use? Monte Carlo values assume a constant variance. With a variance that shifts during the sample, use a bootstrap. With strongly right-skewed returns, such as those of cryptocurrencies, use \cmd{multiplier = "skewed"}. With autocorrelated differences, add lags or use \cmd{"wildps"}.
+
+The critical value for each date of the BSADF sequence comes from the same draws. For \cmd{"mc"} it is the quantile of the running maximum of the ADF sequence up to that date. For the bootstraps it is the quantile of the simulated BSADF at that date.
+
+\subsection{Dates}
+
+A bubble starts at the first date on which $\mathrm{BSADF}_{r_2}$ exceeds its critical value and ends at the first date on which it is below it again. A series is dated only if GSADF rejects (SADF with \cmd{date\_by = "sadf"}), since single crossings also happen by chance. \cmd{min\_length} drops short periods, and \cmd{min\_length = -1} sets it to $\log T$, the usual rule. \cmd{date\_by = "sadf"} uses the ADF sequence instead. \cmd{date\_by = "svadf"} uses the thresholds $\log(t)/10$ to start and $\log(t)/2$ to end \cite{sw26}. It finds at most one period and needs no critical values. Take it as a second opinion only: the theory behind the two thresholds is in a companion paper that has not been peer reviewed.
+
+\cmd{exuber\_redate(b, \_(level = 0.9))} reads the same test again with another \cmd{level}, \cmd{date\_by} or \cmd{min\_length}, without a new simulation.
+
+The start date is the date on which the evidence became clear. The bubble itself usually began a little earlier. The column \emph{direction} tells an explosive rise from an explosive fall, which the statistic alone cannot do.
+
+\subsection{Options}
+
+\begin{longtable*}{@{}P{3.6cm}P{2.1cm}P{9.1cm}@{}}
+\toprule Option & Default & Meaning\\\midrule\endhead
+\cmd{test} & \cmd{"psy"} & the test. Section~\ref{sec:robust} lists the others\\
+\cmd{lags} & 0 & lagged differences $k$ in \eqref{eq:adf}\\
+\cmd{window} & 0 & smallest window. 0 uses the rule for $r_0$. At least 4 observations more than the lags\\
+\cmd{crit} & \cmd{"auto"} & \cmd{"mc"}, \cmd{"wild"}, \cmd{"wildps"} or \cmd{"table"}. \cmd{"auto"} is \cmd{"mc"}, and \cmd{"wild"} for \cmd{test = "sbz"}\\
+\cmd{tb} & 0 & for \cmd{"wildps"}: observations over which false alarms are controlled. 0 for the whole sample, $-1$ for two years\\
+\cmd{multiplier} & \cmd{"normal"} & for \cmd{"wild"}: \cmd{"normal"}, \cmd{"rademacher"}, \cmd{"skewed"}\\
+\cmd{draws} & 999 & simulation or bootstrap draws\\
+\cmd{level} & 0.95 & level for decisions and dates: 0.90, 0.95 or 0.99\\
+\cmd{date\_by} & \cmd{"gsadf"} & \cmd{"gsadf"}, \cmd{"sadf"} or \cmd{"svadf"}\\
+\cmd{min\_length} & 0 & shortest period to report, $-1$ for $\log T$\\
+\cmd{panel} & 0 & 1 adds the panel test of Section~\ref{sec:panel}\\
+\cmd{lag\_select} & \cmd{"fixed"} & for \cmd{panel = 1} and \cmd{crit = "wildps"}: \cmd{"aic"} or \cmd{"bic"} choose the number of lags, at most \cmd{lags} \cite{ps20b}\\
+\cmd{kernel}, \cmd{bandwidth} & \cmd{""}, 0 & for the robust tests. The defaults follow the papers\\
+\cmd{seed} & not set & random seed\\
+\cmd{verbose} & 1 & 0 prints nothing\\
+\bottomrule
+\end{longtable*}
+
+\subsection{The result}
+
+\cmd{b = exuber(...)} returns a bundle. \cmd{b.S[i]} holds series $i$: \cmd{stat} (ADF, SADF, GSADF), \cmd{cv} (one row per statistic, columns 90, 95 and 99\%), \cmd{pval}, \cmd{reject}, \cmd{badf}, \cmd{bsadf}, \cmd{badf\_cv}, \cmd{bsadf\_cv}, \cmd{draws}, and \cmd{episodes}, with the columns start, peak, end, length, direction ($1$ or $-1$) and still running ($0$ or $1$). Dates are observation numbers within the sample and \cmd{b.lab} has their labels. 
+\cmd{exuber\_series(b, "bsadf", i)} turns a sequence of series $i$ into a series of the dataset, to save, plot or use in a regression. The second argument is \cmd{"bsadf"}, \cmd{"badf"}, \cmd{"bsadf\_cv"}, \cmd{"badf\_cv"} (at the chosen level), \cmd{"above"} (statistic minus critical value) or \cmd{"bubble"} (0/1, the explosive periods, the same as \cmd{exuber\_dummy(b, i)}). After a panel test there are also \cmd{"panel"}, \cmd{"panel\_cv"} and \cmd{"panel\_bubble"}, after \cmd{test = "common"} the principal components as \cmd{"component"}, after \cmd{exuber\_monitor()} \cmd{"statistic"}, \cmd{"boundary"} and \cmd{"alarm"}. Dates that were not tested are missing. With panel data all units are filled at once.
+
+\cmd{exuber\_root\_table(b)} estimates the root of each period, see \eqref{eq:root}.
+
+\section{Changing volatility}\label{sec:robust}
+
+A rise in volatility can look like a bubble. This section is about lasting changes in the level of volatility. Volatility that comes in waves and returns to its average, as in a GARCH model, does not invalidate the standard test in large samples, and these versions are not made for it. Besides the wild bootstrap, these versions of the test are available through the option \cmd{test}:
+
+\begin{longtable*}{@{}P{2.0cm}P{12.8cm}@{}}
+\toprule \cmd{test} & What it does\\\midrule\endhead
+\cmd{"time"} & Estimates how variance accumulates over the sample and takes the series at the dates where equal amounts of variance have accumulated \cite{kst24}. The statistic then has a known null distribution.\\
+\cmd{"kernel"} & Divides each difference by a kernel estimate of its standard deviation, cumulates the result, and applies the usual test \cite{hltz24}.\\
+\cmd{"sbz"} & Weighted Dickey--Fuller regressions, with weights from a kernel estimate of the variance \cite{hlz19}. Uses a wild bootstrap.\\
+\cmd{"sign"} & Uses only the signs of the differences, $C_t=\sum_{i\le t}\mathrm{sign}(\Delta y_i)$, which do not depend on volatility at all \cite{hlz20}.\\
+\cmd{"signdm"} & The same with recursively demeaned signs, which are also robust to a level shift \cite{hltz25}.\\
+\bottomrule
+\end{longtable*}
+
+For \cmd{"time"}, \cmd{"sbz"}, \cmd{"sign"} and \cmd{"signdm"} the regressions have no constant and the series is taken relative to its first value. The union test of \cite{hlz19}, which rejects if either SADF or its weighted version does, is \cmd{exuber\_test(y, \_(method = "union"))}.
+
+\section{Several series}\label{sec:panel}
+
+\textbf{Panel test} \cite{pavlidis16}: \cmd{exuber(Y, \_(panel = 1))}. The BSADF sequences are averaged over the $N$ series,
+\begin{equation}
+\text{panel BSADF}_{r_2}=\frac1N\sum_{i=1}^{N}\mathrm{BSADF}_{i,r_2},\qquad \text{panel GSADF}=\sup_{r_2}\ \text{panel BSADF}_{r_2}.
+\end{equation}
+Critical values come from a sieve bootstrap: an autoregression in differences is fitted to every series, and the residuals of all series are resampled at the same dates, which keeps the dependence between them. The series must cover the same dates.
+
+\textbf{Common bubble} \cite{cps23}: \cmd{exuber(Y, \_(test = "common"))} tests the first principal component of the series. Critical values are simulated for the same number of series. All components, their shares of the variance and the loadings are in \cmd{b.components}, \cmd{b.shares} and \cmd{b.loadings}.
+
+\textbf{Shared bubble} \cite{ehls22}: \cmd{exuber\_pair(y, x)}. Two series share a bubble if $y_t-\alpha-\beta x_{t-i}$ is stationary for some lead or lag $i$. The statistic is
+\begin{equation}
+S=\frac{1}{\hat\sigma^2T^2}\sum_{t}\Big(\sum_{s\le t}\hat e_s\Big)^2 ,
+\end{equation}
+where $\hat e$ are the regression residuals. Here the shared bubble is the \emph{null} hypothesis, so a rejection means that the bubbles are different. The lag is the one with the smallest residual variance up to \cmd{max\_lag}, or \cmd{lead\_lag}. Critical values come from a wild bootstrap.
+
+\textbf{Contagion} \cite{gp16}: \cmd{exuber\_pair()} with \cmd{method = "contagion"} and \cmd{delay = d} estimates how strongly the local persistence of $x$ passes on to $y$, $d$ periods later. Rolling AR(1) coefficients of the two series are related by a kernel regression whose coefficient varies over time. \cmd{r\_grid} sets the points at which it is estimated, as fractions of the sample from 0 to 1 (100 equally spaced ones by default). The method is descriptive and has no test.
+
+\section{Other tests: \texttt{exuber\_test()}}
+
+These tests use the whole sample and give a yes or no answer without dates.
+
+\begin{longtable*}{@{}P{3.1cm}P{11.7cm}@{}}
+\toprule \cmd{method} & Test\\\midrule\endhead
+\cmd{"lbi"} & Locally best invariant test \cite{bd25}: $(y_T-y_1)\big/\sqrt{\sum(\Delta y_t)^2}$, standard normal under the null.\\
+\cmd{"quantile"} & Quantile regression version of the Dickey--Fuller $t$-ratio \cite{wsw25}. \cmd{tau} sets the quantile, and 0 chooses the most precise one between 0.2 and 0.8, or among the values in \cmd{tau\_grid}.\\
+\cmd{"ssu"}, \cmd{"gssu"} & Tests for an explosive root that is itself random \cite{kn25}, in the form of SADF and of GSADF. \cmd{union = 1} combines them with SADF or GSADF.\\
+\cmd{"cs"}, \cmd{"gcs"}, \cmd{"cssq"}, \cmd{"gcssq"} & CUSUM and CUSUM-of-squares tests, and their generalised versions \cite{kn25}.\\
+\cmd{"union"} & SADF or its weighted version \cite{hlz19}, with a wild bootstrap.\\
+\cmd{"root"}, \cmd{"root\_cauchy"} & Estimate and confidence interval of the root in the current sample.\\
+\bottomrule
+\end{longtable*}
+
+LBI is the strongest test when the root is fixed, but it can miss a bubble whose root varies, which SSU is made to find. The CUSUM and SSU tests take \cmd{level} from the tables of the paper (0.90, 0.95 or 0.99). The others accept any level from 0.5 to 0.999.
+
+The root comes from $y_t=\rho y_{t-1}+e_t$. The interval is
+\begin{equation}\label{eq:root}
+\hat\rho\pm z_{1-a/2}\,\mathrm{se}(\hat\rho)\quad\text{\cite{gsw19}}\qquad\text{or}\qquad \hat\rho\pm C_{1-a/2}\,\frac{\hat\rho^2-1}{\hat\rho^{\,n}}\quad\text{\cite{pm07}},
+\end{equation}
+where $C$ is a quantile of the Cauchy distribution. The doubling time is $\log 2/\log\hat\rho$. It is left blank when the root is not above 1.
+
+\section{Other dating methods: \texttt{exuber\_dates()}}
+
+These methods fit a model with a start, a peak and a recovery. They always return dates, so test for a bubble first.
+
+\begin{longtable*}{@{}P{2.3cm}P{12.5cm}@{}}
+\toprule \cmd{method} & Dating rule\\\midrule\endhead
+\cmd{"hls"} & Four models are fitted by least squares: a bubble to the end of the sample, a bubble followed by a random walk, a bubble and a collapse to the end, or a bubble, a collapse and a random walk. BIC chooses among them \cite{hls17}. One bubble.\\
+\cmd{"hlw"} & Several bubbles \cite{hlw20}: the recursive test splits the sample and each part is dated as in \cmd{"hls"}.\\
+\cmd{"pdc"} & Splits the sample at the peak, then each side again \cite{pdc21}. \cmd{regimes = 4} adds the recovery, and \cmd{volatility = 1} weights by the estimated variance \cite{ks23}.\\
+\cmd{"knp"} & Least squares with the first residual after the collapse left out, which removes a bias in the start date \cite{knp25}. \cmd{breaks} is the number of break dates, two per bubble. An odd number lets the last bubble run to the end.\\
+\cmd{"recovery"} & Runs the recursive test on the series in reverse order to date the crisis and the recovery \cite{ps18}. Its properties in small samples are not settled, so take the dates as a second opinion. A minimum length (the default is $\log T$) makes the start of the crisis more accurate.\\
+\bottomrule
+\end{longtable*}
+
+\cmd{trim} is the smallest share of the sample in a regime (0.05, or 0.10 for \cmd{"hlw"}). \cmd{b.dates} has one row per bubble with the series, start, peak and recovery.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.72\textwidth]{fig_dates.pdf}
+\caption{Dates from \cmd{exuber\_dates(djclose, \_(method = "hls"))}}\label{fig:dates}
+\end{figure}
+
+\section{Real-time monitoring: \texttt{exuber\_monitor()}}
+
+Monitoring asks when an alarm would have sounded for somebody who watched the data arrive. The first part of the sample, \cmd{train} (a share, or a number of observations), is taken to be free of bubbles. After it, a statistic is compared with a boundary at every date, and the first crossing is the alarm.
+
+\begin{longtable*}{@{}P{2.5cm}P{12.3cm}@{}}
+\toprule \cmd{method} & Statistic and boundary\\\midrule\endhead
+\cmd{"bootstrap"} & BSADF, with a boundary from a wild bootstrap of the training sample \cite{ps20}. The default.\\
+\cmd{"kurozumi"} & ADF from the first observation, with a tabulated boundary \cite{kurozumi20}. \cmd{s0 = 0.4} or \cmd{0.8} also moves the start of the window.\\
+\cmd{"fluc"} & The same statistic with the boundary of \cite{hb12}.\\
+\cmd{"cusum"} & $(y_t-y_m)/\hat\sigma_t$ against $\sqrt{t\,(b+\log(t/m))}$ \cite{hb12}, where $m$ is the end of the training sample. \cmd{boundary = "finite"} uses their small-sample values of $b$. Otherwise $b$ is \cmd{b\_alpha}, 4.6 for the 95\% level.\\
+\cmd{"cusumv"} & The same with each difference divided by a one-sided kernel estimate of its standard deviation \cite{astill23}. \cmd{smooth} is its bandwidth.\\
+\cmd{"lbi"} & CUSUM of the locally best invariant test \cite{bd25}. \cmd{cbar} above 0 gives more weight to later dates (2 is suggested).\\
+\cmd{"qpwy"}, \cmd{"qpsy"} & Quantile versions of the ADF and BSADF sequences \cite{wsw25}. They watch the whole sample, so \cmd{train} is not used. The default boundary is reliable for \cmd{"qpwy"} near the median. With \cmd{"qpsy"}, and with \cmd{tau} far from 0.5, it gives far too many false alarms: the authors of the R package found 20 to 47\% where 5\% was intended. \cmd{boundary = "bootstrap"} removes most of them, and is slower.\\
+\bottomrule
+\end{longtable*}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.88\textwidth]{fig_monitor.pdf}
+\caption{Monitoring the Dow Jones index after the first 40\% of the sample: the alarm sounds in February 1986}\label{fig:mon}
+\end{figure}
+
+\section{Simulated series: \texttt{exuber\_sim()}}
+
+\begin{lstlisting}
+series y = exuber_sim("psy1", $nobs, _(seed = 1))     # simulate a series
+print exuber_sim_defaults("psy1")                     # the parameters of this type
+\end{lstlisting}
+
+\begin{longtable*}{@{}P{4.2cm}P{10.6cm}@{}}
+\toprule Type & Process\\\midrule\endhead
+\cmd{"psy1"}, \cmd{"psy2"} & one or two bubbles with a sudden collapse \cite{psy15}\\
+\cmd{"ps1"}, \cmd{"ps2"} & one or two bubbles with a gradual collapse \cite{ps18}\\
+\cmd{"blanchard"}, \cmd{"rotermann"} & rational bubbles that burst with a given probability \cite{blanchard79,rw18}\\
+\cmd{"evans"} & periodically collapsing bubble \cite{evans91}\\
+\cmd{"dividend"} & fundamental price from random-walk dividends \cite{west88}\\
+\cmd{"common"}, \cmd{"coexplosive"} & several series driven by one bubble \cite{cps23}, a pair \cite{ehls22}\\
+\cmd{"tree"}, \cmd{"mar"}, \cmd{"markov"} & branching tree \cite{gj25}, causal--noncausal autoregression \cite{bkmt25}, Markov switching \cite{cs21}\\
+\cmd{"false"} & a boom in fundamentals that only looks like a bubble \cite{chen26}\\
+\cmd{"shocks"} & only the shocks of the next paragraph, without a bubble or a unit root\\
+\bottomrule
+\end{longtable*}
+
+For the first four types and the two multivariate ones, \cmd{innov} changes the shocks: \cmd{"normal"}, \cmd{"t"}, \cmd{"skewt"}, \cmd{"garch"}, \cmd{"break"} (a jump in the variance), \cmd{"cir"}, \cmd{"sv"} (stochastic volatility) and \cmd{"long"} (long memory). \cmd{v\_start} sets the first variance of \cmd{"cir"} and \cmd{sv\_start} the first log variance of \cmd{"sv"}. The first four types also take your own shocks: \cmd{shocks = e}, a vector with one value for every date but the first.
+
+Two more options of \cmd{"psy1"} change the process. \cmd{shift\_dates} and \cmd{shift\_sizes} add sudden jumps in the level \cite{hltz25}, for example \cmd{\_(shift\_dates = \{50, 150\}, shift\_sizes = \{20, -20\})}. \cmd{coef\_noise = v} makes the root of the bubble vary at random \cite{kn25}: the root $\delta=1+c\,n^{-\alpha}$ becomes $\delta+a\,v_t/\sqrt n$, where $a$ is \cmd{coef\_a}. In \cmd{"coexplosive"}, \cmd{z\_start} and \cmd{z\_end} give the second series a bubble at dates of its own.
+
+\section{Plots: \texttt{exuber\_plot()}}
+
+\cmd{exuber\_plot(b)} opens the plot of any result, and \cmd{exuber\_plot(b, "name.png")} or \cmd{"name.pdf"} saves it. The other file types are \cmd{.svg}, \cmd{.eps} and \cmd{.emf}. With several series there is one window or file per series. On the screen at most eight windows open, those with a bubble first. Windows are at most $1200\times650$ pixels, so they fit any screen.
+
+\begin{longtable*}{@{}P{4.2cm}P{10.6cm}@{}}
+\toprule Option & Effect\\\midrule\endhead
+\cmd{what = "timeline"} & the bubbles of all series in one plot, with peak and length (Figure~\ref{fig:tl}), up to 30 series per plot\\
+\cmd{what = "heatmap"} & the same, darker the further the statistic is above its critical value\\
+\cmd{what = "roots"} & the root of every explosive period with its interval\\
+\cmd{what = "panel"} & the panel test\\
+\cmd{what = "null"} & the simulated distribution of SADF and GSADF without a bubble, and the statistics. Not with \cmd{crit = "table"}\\
+\cmd{what = "fit"} & after \cmd{exuber\_test()} with \cmd{method = "root"}: the series and the path that its root implies\\
+\cmd{series = i} & series $i$ only, or several, as in \cmd{\{1, 3\}}\\
+\cmd{show = "both"} & the series and the test. \cmd{"series"} or \cmd{"test"} draws one of them\\
+\cmd{shade = "period"} & shades the explosive periods. \cmd{"excess"} fills the area between the statistic and its critical value, \cmd{"none"} shades nothing\\
+\cmd{separate = 1} & every panel in a window or file of its own\\
+\cmd{scale = 1.5} & text size, from 0.8 to 2\\
+\bottomrule
+\end{longtable*}
+
+Red marks an explosive rise and blue an explosive fall.
+
+\section{From the R package to gretl}\label{sec:map}
+
+Every test, dating method, monitor and simulator of the R package has a counterpart here:
+
+\begin{longtable*}{@{}P{6.4cm}P{8.4cm}@{}}
+\toprule In R & In gretl\\\midrule\endhead
+\cmd{radf}, \cmd{summary}, \cmd{diagnostics} & \cmd{exuber(Y)}\\
+\cmd{datestamp} & part of \cmd{exuber()}, and \cmd{exuber\_redate()}\\
+\cmd{radf\_mc\_cv}, \cmd{mc\_cv}, \cmd{radf\_mc\_distr} & \cmd{crit = "mc"}, or \cmd{exuber\_critical(n)}\\
+the critical values that R downloads & \cmd{crit = "table"}\\
+\cmd{radf\_wb\_cv}, \cmd{wb\_cv}, \cmd{radf\_wb\_distr} & \cmd{crit = "wild"}\\
+\cmd{radf\_wb\_ps\_cv}, \cmd{radf\_wb\_cv2}, \cmd{ps\_tb} & \cmd{crit = "wildps"}, \cmd{tb}\\
+\cmd{radf\_sb\_cv}, \cmd{sb\_cv}, \cmd{radf\_sb\_distr} & \cmd{panel = 1}\\
+\cmd{radf\_tt}, \cmd{radf\_kp}, \cmd{radf\_sbz} & \cmd{test = "time"}, \cmd{"kernel"}, \cmd{"sbz"}\\
+\cmd{radf\_sign}, \cmd{radf\_sign\_dm}, \cmd{radf\_common} & \cmd{test = "sign"}, \cmd{"signdm"}, \cmd{"common"}\\
+\cmd{psy\_minw}, \cmd{psy\_ds} & \cmd{window = 0}, \cmd{min\_length = -1}\\
+\cmd{lbi\_test}, \cmd{quantile\_test}, \cmd{ssu\_test}, \cmd{cusum\_test}, \cmd{radf\_sbz\_union} & \cmd{exuber\_test()}\\
+\cmd{rootstamp} & \cmd{exuber\_root\_table()}, \cmd{method = "root"}\\
+\cmd{dating\_hls}, \cmd{dating\_hlw}, \cmd{dating\_pdc}, \cmd{dating\_knp}, \cmd{radf\_recovery} & \cmd{exuber\_dates()}\\
+\cmd{monitor}, \cmd{monitor\_cusum}, \cmd{monitor\_lbi}, \cmd{monitor\_quantile} & \cmd{exuber\_monitor()}\\
+\cmd{cobubble\_test}, \cmd{contagion\_reg} & \cmd{exuber\_pair()}\\
+\cmd{sim\_psy1} and the other \cmd{sim\_} functions & \cmd{exuber\_sim()}\\
+\cmd{tidy}, \cmd{augment}, \cmd{augment\_join} & the matrices in the result, \cmd{exuber\_series()}\\
+\cmd{autoplot} with \cmd{display}, \cmd{style}, \cmd{shade} & \cmd{exuber\_plot()} with \cmd{show}, \cmd{what}, \cmd{shade}\\
+\cmd{sim\_data} & \cmd{sim\_data.gdt} in the folder \cmd{examples}\\
+\bottomrule
+\end{longtable*}
+
+What has no counterpart is specific to R: the theme and colour functions for ggplot2, the number of processor threads, and the old plot style of exuber 1.
+
+\section{Comparison with R and Python}
+
+\subsection{The example of the exuber package}
+
+The folder \cmd{examples} (the \emph{Resources} button in gretl's package browser) repeats the example in the introduction of the R package: four European stock indices, weekly averages from mid-1991 to August 1998, $T=372$, one lag. \cmd{eu\_stocks.inp} runs it in gretl, \cmd{eu\_stocks.R} in R and \cmd{eu\_stocks.py} in Python.
+
+\begin{table}[H]\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{3}{c}{gretl} & \multicolumn{3}{c}{R}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+ & ADF & SADF & GSADF & ADF & SADF & GSADF\\\midrule
+DAX & 1.4534 & 4.9513 & 5.1831 & 1.4534 & 4.9513 & 5.1831\\
+SMI & 1.7702 & 4.2837 & 4.4932 & 1.7702 & 4.2837 & 4.4932\\
+CAC & 0.9870 & 2.9088 & 2.9664 & 0.9870 & 2.9088 & 2.9664\\
+FTSE & 0.1945 & 2.5563 & 2.6689 & 0.1945 & 2.5563 & 2.6689\\
+\bottomrule
+\end{tabular}
+\caption{Test statistics for the four indices}
+\end{table}
+
+With $\log T$ as the minimum length and the ready-made critical values of each program, both report the same periods with the same lengths: 38 and 29 weeks for the DAX, 11, 20, 8 and 39 for the SMI, 6 and 22 for the CAC, and 8, 8 and 19 for the FTSE.
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.72\textwidth]{fig_timeline.pdf}\\[4pt]
+\includegraphics[width=0.72\textwidth]{fig_heatmap.pdf}
+\caption{Explosive periods of the four indices, \cmd{exuber\_plot(b)} with \cmd{what = "timeline"} and \cmd{what = "heatmap"}}\label{fig:tl}
+\end{figure}
+
+\cmd{sim\_data.inp} runs the first example on the website of the R package, with its five simulated series and the ready-made critical values. The statistics are the same, and so are all dates but one: the first bubble of \cmd{psy2} starts one month earlier, because the two tables of critical values come from different random numbers.
+
+\subsection{Speed}
+
+\begin{table}[H]\centering
+\begin{tabular}{lrr}
+\toprule
+ & statistics, four series & 999 simulated samples\\\midrule
+gretl 2026b & 0.09 s & 7.0 s\\
+R (compiled C++, one thread) & 0.01 s & 2.6 s\\
+\bottomrule
+\end{tabular}
+\caption{Run time for $T=372$ and one lag on the same two-core machine}
+\end{table}
+
+All windows that end at the same date are computed in one step from cumulated sums, so the cost of a window does not depend on its length.
+
+\subsection{Checks}
+
+\begin{itemize}
+\item \textbf{Statistics.} Every test, dating and monitoring statistic was compared with the R package in two ways. On seven simulated series, 145 comparisons agree to $10^{-6}$ or better, except the bandwidth that the contagion regression finds by numerical search, which agrees to $10^{-4}$. On 60 random series of twelve kinds, with 30 to 300 observations and 0 to 3 lags, 19{,}370 values were compared, and 65 differ. In 54 of them the difference is in the sixth or seventh decimal, and direct regressions confirm gretl's values. In the other 11 the R package stops with an error.
+\item \textbf{Dates.} Given the same critical values, all bubble periods, their peaks, directions and lengths are identical (22 comparisons).
+\item \textbf{Critical values.} With 2000 to 4000 draws, the critical values of all tests agree with those of the R package within simulation noise.
+
+\item \textbf{Ready-made critical values.} For 58 sample sizes from 20 to 4000 and all five lags, the 95\% values of SADF and GSADF differ from the table of the R package by 0.03 on average, which is simulation noise.
+\item \textbf{Less common settings.} Own grids and boundaries, all principal components and dates at another level were compared separately and are the same as in R.
+\item \textbf{Simulators.} With the same shocks, \cmd{"psy1"} (also with level shifts and a random root) and \cmd{"ps1"} give exactly the series of the R package.
+\item \textbf{Rejection rates.} In 200 random walks with $T=80$, every version of the test rejects between 1.0\% and 7.5\% of the time at the 5\% level (standard error 1.5 points).
+\item \textbf{Version compared.} The development version 2.0.0.9000 of the R package at commit \cmd{8044973} of 23 December 2026 on GitHub (\cmd{kvasilopoulos/exuber}). This version keeps changing, so later commits may give other results. It corrects three mistakes of version 2.0.0, the one on CRAN, and in these three cases 2.0.0 gives other numbers than this package. First, 2.0.0 leaves the intercept out of the sieve regression of the panel test, which gives lower critical values and too many rejections. Its authors have since restored it, as in \cite{pavlidis16}. Second, with \cmd{crit = "wildps"} it computes the bootstrap statistics without lags whatever the number of lags, so with autocorrelated differences its critical values are far too high. Third, it multiplies a bandwidth that the user gives to the kernel test by $T^{-1/4}$, so \cmd{test = "kernel"} with your own \cmd{bandwidth} gives another statistic. The default bandwidth is not affected. This package follows the corrected version in all three cases.
+\item \textbf{gretl.} The full-sample ADF statistic equals that of gretl's \cmd{adf} command.
+\item \textbf{Robustness.} A script with 218 checks of options, unusual data and error messages passes on gretl 2023c and 2026b, and so do 4{,}000 calls with random data and options: each gives a result or a message that says what is wrong.
+\end{itemize}
+
+\subsection{Where this package differs from the R package}
+
+\begin{itemize}
+\item \textbf{Flat stretches and huge ranges.} The statistics of the data are computed in a way that stays exact when a series grows by many orders of magnitude, as in a hyperinflation. Windows in which the series does not move are left out. With lags, the R package stops when such a window occurs.
+\item \textbf{Kernel test.} The dates of \cmd{test = "kernel"} refer to the original series, while the R package counts from the second observation.
+\item \textbf{Roots.} A doubling time is not reported for a root below 1, and the Cauchy interval is reported for an explosive root only.
+\item \textbf{Log dividends.} \cmd{exuber\_sim("dividend", n, \_(log = 1))} exponentiates the random walk, as the help of the R package describes, and uses the drift of 0.013 and the variance of 0.016 that West \cite{west88} reports for the S\&P index. The R package leaves out the exponential, and its default variance is 0.16, ten times larger. With that variance the expected growth of dividends, 9.7\% a period, is above the discount rate of 5\%, so its prices are negative.
+\end{itemize}
+
+\section{Points to keep in mind}
+
+\begin{itemize}
+\item An explosive period is evidence of a bubble only relative to fundamentals. Test a ratio, such as price to dividends or price to income, where one is available.
+\item With several series, some rejections happen by chance. The panel test is the joint answer.
+\item With autocorrelated differences, too few lags make the tests reject too often, and many lags cost power. One or two are common.
+\item If volatility changes over the sample, compare the standard test with the wild bootstrap or a test of Section~\ref{sec:robust}. No rejection by \cmd{"time"}, \cmd{"kernel"} or \cmd{"sbz"} is weak evidence when the bubble has already burst: these tests read the crash as a rise in volatility. In simulated samples of 80 observations they found a bubble that was still running in 82 to 84\% of the cases, and one that had crashed inside the sample in less than 4\%, while the standard test found it in 86\%. The R package gives the same picture. The sign-based test found 45\%.
+\item \cmd{crit = "wildps"} and the panel test fit an autoregression to the differences. When the differences are explosive themselves, a note says that this bootstrap is not reliable.
+\end{itemize}
+
+\section*{Further reading}
+
+Surveys of the field are \cite{hu23} and \cite{skrobotov23}. The limit theory of the recursive tests is in \cite{psy15b}, the choice of the regression in \cite{psy14}, an early application to dating in \cite{py11}, and the reason why the tests also signal crashes in \cite{ps19}. \cite{mw21} compare several of these tests under realistic stock returns. On the version without a constant see \cite{whitehouse19}, and on monitoring \cite{astill18} and \cite{whl25}.
+
+\section*{Acknowledgement}
+
+The methods, conventions and tabulated constants follow the R package exuber (development version 2.0.0.9000, commit \cmd{8044973} of 23 December 2026) by Kostas Vasilopoulos, Efthymios Pavlidis, Enrique Mart\'inez-Garc\'ia and Simon Spavound, which is published under the GPL-3 licence, as is this package. Please cite \cite{vpm22} and the paper of the method you use. The \cmd{EuStockMarkets} data come from R's datasets package, and they were provided by Erste Bank AG, Vienna.
+
+\begin{thebibliography}{99}\small\setlength{\itemsep}{0pt}
+\bibitem{astill18} Astill, S., Harvey, D. I., Leybourne, S. J., Sollis, R. and Taylor, A. M. R. (2018). Real-time monitoring for explosive financial bubbles. \emph{Journal of Time Series Analysis}, 39(6), 863--891.
+\bibitem{astill23} Astill, S., Harvey, D. I., Leybourne, S. J., Taylor, A. M. R. and Zu, Y. (2023). CUSUM-based monitoring for explosive episodes in financial data in the presence of time-varying volatility. \emph{Journal of Financial Econometrics}, 21(1), 187--227.
+\bibitem{blanchard79} Blanchard, O. J. (1979). Speculative bubbles, crashes and rational expectations. \emph{Economics Letters}, 3(4), 387--389.
+\bibitem{bkmt25} Blasques, F., Koopman, S. J., Mingoli, G. and Telg, S. (2025). A novel test for the presence of local explosive dynamics. \emph{Journal of Time Series Analysis}, 46(5), 966--980.
+\bibitem{bd25} Breitung, J. and Diegel, M. (2025). Sequential detector statistics for speculative bubbles. \emph{Journal of Time Series Analysis}, 46(5), 829--845.
+\bibitem{cs21} Chan, J. C. C. and Santi, C. (2021). Speculative bubbles in present-value models: A Bayesian Markov-switching state space approach. \emph{Journal of Economic Dynamics and Control}, 127, 104101.
+\bibitem{chen26} Chen, H., Chen, L., Huang, D., Li, Y. and Zhang, Z. (2026). Technology fundamentals and false bubble detection: Evidence from dot-com and AI episodes. arXiv:2604.25826.
+\bibitem{cps23} Chen, Y., Phillips, P. C. B. and Shi, S. (2023). Common bubble detection in large dimensional financial systems. \emph{Journal of Financial Econometrics}, 21(4), 989--1063.
+\bibitem{evans91} Evans, G. W. (1991). Pitfalls in testing for explosive bubbles in asset prices. \emph{American Economic Review}, 81(4), 922--930.
+\bibitem{ehls22} Evripidou, A. C., Harvey, D. I., Leybourne, S. J. and Sollis, R. (2022). Testing for co-explosive behaviour in financial time series. \emph{Oxford Bulletin of Economics and Statistics}, 84(3), 624--650.
+\bibitem{gj25} Gourieroux, C. and Jasiak, J. (2025). A stochastic tree for bubble asset modelling and pricing. \emph{Journal of Time Series Analysis}, 46(5), 932--944.
+\bibitem{gp16} Greenaway-McGrevy, R. and Phillips, P. C. B. (2016). Hot property in New Zealand: Empirical evidence of housing bubbles in the metropolitan centres. \emph{New Zealand Economic Papers}, 50(1), 88--113.
+\bibitem{gsw19} Guo, G., Sun, Y. and Wang, S. (2019). Testing for moderate explosiveness. \emph{The Econometrics Journal}, 22(1), 73--95.
+\bibitem{hafner20} Hafner, C. M. (2020). Testing for bubbles in cryptocurrencies with time-varying volatility. \emph{Journal of Financial Econometrics}, 18(2), 233--249.
+\bibitem{hls17} Harvey, D. I., Leybourne, S. J. and Sollis, R. (2017). Improving the accuracy of asset price bubble start and end date estimators. \emph{Journal of Empirical Finance}, 40, 121--138.
+\bibitem{hlst16} Harvey, D. I., Leybourne, S. J., Sollis, R. and Taylor, A. M. R. (2016). Tests for explosive financial bubbles in the presence of non-stationary volatility. \emph{Journal of Empirical Finance}, 38(B), 548--574.
+\bibitem{hltz25} Harvey, D. I., Leybourne, S. J., Tatlow, B. S. and Zu, Y. (2025). Unit root tests for explosive financial bubbles in the presence of deterministic level shifts. \emph{Oxford Bulletin of Economics and Statistics}, 87(5), 880--898.
+\bibitem{hltz24} Harvey, D. I., Leybourne, S. J., Taylor, A. M. R. and Zu, Y. (2025). A new heteroskedasticity-robust test for explosive bubbles. \emph{Journal of Time Series Analysis}, 46(5), 846--866.
+\bibitem{hlw20} Harvey, D. I., Leybourne, S. J. and Whitehouse, E. J. (2020). Date-stamping multiple bubble regimes. \emph{Journal of Empirical Finance}, 58, 226--246.
+\bibitem{hlz19} Harvey, D. I., Leybourne, S. J. and Zu, Y. (2019). Testing explosive bubbles with time-varying volatility. \emph{Econometric Reviews}, 38(10), 1131--1151.
+\bibitem{hlz20} Harvey, D. I., Leybourne, S. J. and Zu, Y. (2020). Sign-based unit root tests for explosive financial bubbles in the presence of deterministically time-varying volatility. \emph{Econometric Theory}, 36(1), 122--169.
+\bibitem{hb12} Homm, U. and Breitung, J. (2012). Testing for speculative bubbles in stock markets: A comparison of alternative methods. \emph{Journal of Financial Econometrics}, 10(1), 198--231.
+\bibitem{hu23} Hu, Y. (2023). A review of Phillips-type right-tailed unit root bubble detection tests. \emph{Journal of Economic Surveys}, 37(1), 141--158.
+\bibitem{knp25} Kejriwal, M., Nguyen, L. and Perron, P. (2025). An improved procedure for retrospectively dating the emergence and collapse of bubbles. \emph{Journal of Time Series Analysis}, 46(5), 867--883.
+\bibitem{kurozumi20} Kurozumi, E. (2020). Asymptotic properties of bubble monitoring tests. \emph{Econometric Reviews}, 39(5), 510--538.
+\bibitem{kn25} Kurozumi, E. and Nishi, M. (2025). Testing for a bubble with a stochastically varying explosive coefficient. \emph{Journal of Time Series Analysis}, 46(5), 945--965.
+\bibitem{ks23} Kurozumi, E. and Skrobotov, A. (2023). Improving the accuracy of bubble date estimators under time-varying volatility. arXiv:2306.02977.
+\bibitem{kst24} Kurozumi, E., Skrobotov, A. and Tsarev, A. (2023). Time-transformed test for bubbles under non-stationary volatility. \emph{Journal of Financial Econometrics}, 21(4), 1282--1307.
+\bibitem{mw21} Monschang, V. and Wilfling, B. (2021). Sup-ADF-style bubble-detection methods under test. \emph{Empirical Economics}, 61(1), 145--172.
+\bibitem{pdc21} Pang, T., Du, L. and Chong, T. T. L. (2021). Estimating multiple breaks in nonstationary autoregressive models. \emph{Journal of Econometrics}, 221(1), 277--311.
+\bibitem{pavlidis16} Pavlidis, E., Yusupova, A., Paya, I., Peel, D., Mart\'inez-Garc\'ia, E., Mack, A. and Grossman, V. (2016). Episodes of exuberance in housing markets: In search of the smoking gun. \emph{Journal of Real Estate Finance and Economics}, 53(4), 419--449.
+\bibitem{ps20b} Pedersen, T. Q. and Sch\"utte, E. C. M. (2020). Testing for explosive bubbles in the presence of autocorrelated innovations. \emph{Journal of Empirical Finance}, 58, 207--225.
+\bibitem{pm07} Phillips, P. C. B. and Magdalinos, T. (2007). Limit theory for moderate deviations from a unit root. \emph{Journal of Econometrics}, 136(1), 115--130.
+\bibitem{ps18} Phillips, P. C. B. and Shi, S. (2018). Financial bubble implosion and reverse regression. \emph{Econometric Theory}, 34(4), 705--753.
+\bibitem{ps19} Phillips, P. C. B. and Shi, S. (2019). Detecting financial collapse and ballooning sovereign risk. \emph{Oxford Bulletin of Economics and Statistics}, 81(6), 1336--1361.
+\bibitem{ps20} Phillips, P. C. B. and Shi, S. (2020). Real time monitoring of asset markets: Bubbles and crises. In \emph{Handbook of Statistics}, 42, 61--80. Elsevier.
+\bibitem{psy14} Phillips, P. C. B., Shi, S. and Yu, J. (2014). Specification sensitivity in right-tailed unit root testing for explosive behaviour. \emph{Oxford Bulletin of Economics and Statistics}, 76(3), 315--333.
+\bibitem{psy15} Phillips, P. C. B., Shi, S. and Yu, J. (2015). Testing for multiple bubbles: Historical episodes of exuberance and collapse in the S\&P 500. \emph{International Economic Review}, 56(4), 1043--1078.
+\bibitem{psy15b} Phillips, P. C. B., Shi, S. and Yu, J. (2015). Testing for multiple bubbles: Limit theory of real-time detectors. \emph{International Economic Review}, 56(4), 1079--1134.
+\bibitem{pwy11} Phillips, P. C. B., Wu, Y. and Yu, J. (2011). Explosive behavior in the 1990s Nasdaq: When did exuberance escalate asset values? \emph{International Economic Review}, 52(1), 201--226.
+\bibitem{py11} Phillips, P. C. B. and Yu, J. (2011). Dating the timeline of financial bubbles during the subprime crisis. \emph{Quantitative Economics}, 2(3), 455--491.
+\bibitem{rw18} Rotermann, B. and Wilfling, B. (2018). A new stock-price bubble with stochastically deflating trajectories. \emph{Applied Economics Letters}, 25(15), 1091--1096.
+\bibitem{sw26} Sarkar, A. and Wells, M. T. (2026). Is there an AI bubble? Robust date-stamping for periods of exuberance. \emph{Frontiers of Mathematical Finance}, 10, 1--42.
+\bibitem{skrobotov23} Skrobotov, A. (2023). Testing for explosive bubbles: A review. \emph{Dependence Modeling}, 11(1), 20220152.
+\bibitem{vpm22} Vasilopoulos, K., Pavlidis, E. and Mart\'inez-Garc\'ia, E. (2022). exuber: Recursive right-tailed unit root testing with R. \emph{Journal of Statistical Software}, 103(10), 1--26. doi:10.18637/jss.v103.i10.
+\bibitem{west88} West, K. D. (1988). Dividend innovations and stock price volatility. \emph{Econometrica}, 56(1), 37--61.
+\bibitem{whitehouse19} Whitehouse, E. J. (2019). Explosive asset price bubble detection with unknown bubble length and initial condition. \emph{Oxford Bulletin of Economics and Statistics}, 81(1), 20--41.
+\bibitem{whl25} Whitehouse, E. J., Harvey, D. I. and Leybourne, S. J. (2025). Real-time monitoring procedures for early detection of bubbles. \emph{International Journal of Forecasting}, 41(3), 1260--1277.
+\bibitem{wsw25} Wu, R., Shi, S. and Wu, J. (2025). Quantile analysis for financial bubble detection and surveillance. \emph{Journal of Time Series Analysis}, 46(5), 908--931.
+\end{thebibliography}
+\end{document}

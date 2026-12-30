@@ -1,0 +1,15 @@
+# made by build.inp
+exuber.gfn
+exuber.zip
+# LaTeX
+doc/*.aux
+doc/*.log
+doc/*.out
+doc/*.toc
+doc/*.fls
+doc/*.fdb_latexmk
+doc/*.synctex.gz
+doc/exuber.pdf
+# R and Python
+.Rhistory
+__pycache__/

@@ -1,0 +1,1765 @@
+# ---------------------------------------------------------------------
+# 12. Options, data and labels
+# ---------------------------------------------------------------------
+
+function bundle exuber_defaults (string which[null] "test, single, dates, monitor, pair, plot or critical")
+    # every option of exuber(), exuber_test(), exuber_dates(), exuber_monitor(),
+    # exuber_pair(), exuber_plot() or exuber_critical() with its default value
+    bundle d
+    string what = exists(which) ? which : "test"
+    if what == "test"
+        d = _(test = "psy", lags = 0, window = 0, crit = "auto", draws = 999)
+        d = d + _(level = 0.95, date_by = "gsadf", min_length = 0)
+        d = d + _(multiplier = "normal", lag_select = "fixed", kernel = "", bandwidth = 0)
+        d = d + _(tb = 0, panel = 0, seed = NA, verbose = 1)
+    elif what == "critical"
+        d = _(test = "psy", lags = 0, window = 0, crit = "mc", draws = 999, nseries = 5)
+        d = d + _(seed = NA, verbose = 1)
+    elif what == "single"
+        d = _(method = "lbi", level = 0.95, window = 0, tau = 0, tau_grid = {}, draws = 999)
+        d = d + _(union = 0, kernel = "", bandwidth = 0, seed = NA, verbose = 1)
+    elif what == "dates"
+        d = _(method = "hls", trim = NA, regimes = 3, volatility = 0, breaks = 2, correct = 1)
+        d = d + _(level = 0.95, draws = NA, window = 0, lags = 0, min_length = -1, gap = 3)
+        d = d + _(kernel = "", bandwidth = 0, seed = NA, verbose = 1)
+    elif what == "monitor"
+        d = _(method = "bootstrap", train = 0.5, level = 0.95, window = 0, lags = 0)
+        d = d + _(lag_select = "fixed", s0 = 0, boundary = "asymptotic", smooth = 20)
+        d = d + _(cbar = 0, b_alpha = 4.6, tau = 0.5, draws = 499, kernel = "", seed = NA, verbose = 1)
+    elif what == "pair"
+        d = _(method = "cobubble", lead_lag = NA, max_lag = 6, level = 0.95, draws = 499)
+        d = d + _(window = 0, delay = 0, bandwidth = 0, r_grid = {}, seed = NA, verbose = 1)
+    elif what == "plot"
+        d = _(what = "auto", series = {}, show = "both", shade = "period", separate = 0, scale = 1.5)
+    else
+        funcerr "exuber_defaults: use test, single, dates, monitor, pair, plot or critical"
+    endif
+    return d
+end function
+
+function scalar exuber_find (const strings S, string s)
+    # position of s in S, 0 if absent
+    loop i=1..nelem(S)
+        if S[i] == s
+            return i
+        endif
+    endloop
+    return 0
+end function
+
+function bundle exuber_options (const bundle user, const bundle dflt, string fn)
+    # merge the user's options over the defaults, after checking the names
+    # and the type of every value
+    bundle u = user
+    strings ku = getkeys(user)
+    strings kd = getkeys(dflt)
+    loop i=1..nelem(ku)
+        string k = ku[i]
+        if exuber_find(kd, k) == 0
+            string all = flatten(kd, ", ")
+            printf "%s: unknown option '%s'\nValid options: %s\n", fn, k, all
+            funcerr "unknown option"
+        endif
+        scalar tu = typeof(user[k])
+        scalar td = typeof(dflt[k])
+        if tu == typeof({1}) && td == 1
+            # a 1 x 1 matrix will do for a number
+            matrix v = user[k]
+            if rows(v) == 1 && cols(v) == 1
+                scalar val = v[1]
+                u[k] = val
+                tu = 1
+            endif
+        elif tu == 1 && td == typeof({1})
+            # and a number for a vector of length one
+            scalar val = user[k]
+            matrix v = {val}
+            u[k] = v
+            tu = td
+        endif
+        if tu != td
+            printf "%s: option '%s' must be %s\n", fn, k, td == 1 ? "a number" : \
+                   (td == typeof({1}) ? "a number or a vector such as {1, 2}" : "a string in quotes")
+            funcerr "wrong type of option"
+        elif td == 1
+            if !ok(u[k]) && ok(dflt[k])
+                printf "%s: option '%s' has a missing value\n", fn, k
+                funcerr "missing option value"
+            endif
+        endif
+    endloop
+    return u + dflt
+end function
+
+function void exuber_unused (const bundle user, string key, scalar used, string when, string fn)
+    # an option that has no effect in this call is worth a remark
+    if inbundle(user, key) && !used
+        printf "%s: note: '%s' has no effect here; it is for %s\n", fn, key, when
+    endif
+end function
+
+function void exuber_choice (const bundle o, string key, const strings ok, string fn)
+    if exuber_find(ok, o[key]) == 0
+        string all = flatten(ok, ", ")
+        printf "%s: option '%s' = \"%s\" not recognised; use one of: %s\n", fn, key, o[key], all
+        funcerr "invalid option value"
+    endif
+end function
+
+function void exuber_range (const bundle o, string key, scalar lo, scalar hi, bool whole, string fn)
+    scalar x = o[key]
+    if !ok(x)
+        return
+    endif
+    if x < lo || x > hi || (whole && x != floor(x))
+        printf "%s: option '%s' must be %s between %.10g and %.10g\n", fn, key, \
+               whole ? "a whole number" : "a number", lo, hi
+        funcerr "invalid option value"
+    endif
+end function
+
+function void exuber_unused_by (const bundle user, const bundle uses, string method, string fn)
+    # uses: option -> the methods it is for, separated by spaces
+    strings K = getkeys(uses)
+    loop i=1..nelem(K)
+        string k = K[i]
+        string m = uses[k]
+        scalar used = instring(sprintf(" %s ", m), sprintf(" %s ", method)) > 0
+        exuber_unused(user, k, used, sprintf("method = %s", strsub(m, " ", ", ")), fn)
+    endloop
+end function
+
+function scalar exuber_level_index (scalar level, string fn)
+    if ok(level)
+        loop i=1..3
+            if abs(level - {0.90, 0.95, 0.99}[i]) < 1e-9
+                return i
+            endif
+        endloop
+    endif
+    printf "%s: option 'level' must be 0.90, 0.95 or 0.99\n", fn
+    funcerr "invalid option value"
+end function
+
+function scalar exuber_window (scalar window, int nlag, int T, string name, string fn, int least[4])
+    # smallest window: the option or the rule, checked against lags and T
+    scalar m = window > 0 ? window : exuber_minwin(T)
+    if m < nlag + least
+        printf "%s: the smallest window of '%s' has %d observations; ", fn, name, m
+        if nlag > 0
+            printf "with %d lag%s it needs %d or more.\n", nlag, nlag == 1 ? "" : "s", nlag + least
+            print "Set a larger 'window' or use fewer lags."
+        else
+            printf "it needs %d or more\n", least
+        endif
+        funcerr "window too short"
+    elif m > T - nlag - 5
+        printf "%s: a window of %d observations is too long for '%s', which has %d\n", fn, m, name, T
+        funcerr "window too long"
+    endif
+    return m
+end function
+
+function string exuber_pad (string s, int w)
+    # pad on the right to w characters (also for non-Latin letters)
+    loop while strlen(s) < w
+        s ~= " "
+    endloop
+    return s
+end function
+
+function scalar exuber_colwidth (const strings names)
+    scalar w = 10
+    loop i=1..nelem(names)
+        w = xmax(w, strlen(names[i]))
+    endloop
+    return w + 2
+end function
+
+function void exuber_level_free (scalar level, string fn)
+    # tests whose critical values come from a formula or from simulation
+    if !ok(level) || level < 0.5 || level > 0.999
+        printf "%s: option 'level' must be between 0.5 and 0.999\n", fn
+        funcerr "invalid option value"
+    endif
+end function
+
+function matrix exuber_grid (const matrix g, string key, scalar lo, scalar hi, string fn)
+    # a vector option: checked and sorted
+    matrix v = vec(g)
+    if rows(v) == 0
+        return v
+    endif
+    if sumc(!ok(v)) > 0 || minc(v) < lo || maxc(v) > hi
+        printf "%s: the values of option '%s' must lie between %g and %g\n", fn, key, lo, hi
+        funcerr "invalid option value"
+    endif
+    return sort(v)
+end function
+
+function strings exuber_labels (scalar t0, scalar n)
+    # date labels of n observations after observation t0
+    strings S = array(n)
+    if $datatype == 3
+        # dates of the time dimension if they are set, else 1, 2, ...
+        scalar pp = $panelpd
+        series od = 0
+        if pp > 0
+            catch series od = $obsdate
+            pp = $error ? 0 : pp
+        endif
+        loop i=1..n
+            if pp == 1 || pp == 4 || pp == 12
+                scalar v = od[t0+i]
+                scalar yy = floor(v/10000)
+                scalar mm = floor(v/100) - 100*yy
+                S[i] = pp == 1 ? sprintf("%d", yy) : \
+                       (pp == 4 ? sprintf("%d:%d", yy, 1+floor((mm-1)/3)) : sprintf("%d:%02d", yy, mm))
+            else
+                S[i] = sprintf("%d", i)
+            endif
+        endloop
+        return S
+    endif
+    loop i=1..n
+        S[i] = obslabel(t0+i)
+    endloop
+    return S
+end function
+
+function matrix exuber_xaxis (const strings S, scalar *kind)
+    # Labels as numbers for the plots. kind 2, dates: 1990:3 is 1990.5 and
+    # 2001-07-01 is 2001.5; kind 1, plain numbers; kind 0, any other text:
+    # the position, and the plots show the labels themselves.
+    scalar n = nelem(S)
+    matrix x = seq(1,n)'
+    scalar nper = $datatype == 3 ? $panelpd : $pd
+    kind = 0
+    loop i=1..n
+        string s = S[i]
+        string left = regsub(s, "[^0-9].*$", "")
+        string rest = regsub(s, "^[0-9]+", "")
+        scalar k = 0
+        if strlen(left) == 0 || strlen(left) > 9
+            k = 0
+        elif strlen(rest) == 0
+            k = 1
+            x[i] = atof(left)
+        elif strlen(regsub(rest, "^:[0-9]+$", "")) == 0
+            k = 2
+            string sub = substr(rest, 2, strlen(rest))
+            x[i] = atof(left) + (atof(sub)-1) / nper
+        elif strlen(regsub(rest, "^-[0-9][0-9]-[0-9][0-9]$", "")) == 0
+            k = 3
+            string mm = substr(rest, 2, 3)
+            string dd = substr(rest, 5, 6)
+            x[i] = atof(left) + (atof(mm)-1)/12 + (atof(dd)-1)/365.25
+        endif
+        if k == 0 || (i > 1 && k != kind)
+            kind = 0
+            return seq(1,n)'
+        endif
+        kind = k
+    endloop
+    if n > 1
+        if minc(x[2:n] - x[1:n-1]) <= 0
+            kind = 0
+            return seq(1,n)'
+        endif
+    endif
+    kind = xmin(kind, 2)
+    return x
+end function
+
+function matrix exuber_values (const series s)
+    # the current sample as a vector, missing values kept
+    scalar a = $t1 - 1
+    scalar n = $nobs
+    matrix v = zeros(n,1)
+    loop k=1..n
+        v[k] = s[a+k]
+    endloop
+    return v
+end function
+
+function bundle exuber_data (const list Y0, string fn, const strings called[null])
+    # the series as columns, their names, the date labels
+    bundle D
+    # a series of text gives the names of the units of a panel
+    list Y = null
+    strings who = array(0)
+    matrix code = {}
+    loop i=1..nelem(Y0)
+        strings sv = strvals(Y0[i])
+        if nelem(sv) == 0
+            Y += Y0[i]
+        elif $datatype == 3 && nelem(who) == 0
+            who = sv
+            series s = Y0[i]
+            code = exuber_values(s)
+        else
+            string nj = varname(Y0[i])
+            printf "%s: '%s' holds text, not numbers\n", fn, nj
+            funcerr "text series"
+        endif
+    endloop
+    if nelem(Y) < 1
+        funcerr "no numeric series given"
+    endif
+    D.var = ""
+    D.panel = $datatype == 3
+    if D.panel
+        if nelem(Y) > 1
+            printf "%s: with panel data give one series; its units are the columns\n", fn
+            funcerr "one series only with panel data"
+        endif
+        scalar T = $pd
+        series s = Y[1]
+        matrix m = exuber_values(s)
+        if rows(m) % T != 0
+            printf "%s: with panel data use complete units (smpl full)\n", fn
+            funcerr "incomplete panel"
+        endif
+        scalar N = rows(m)/T
+        D.X = mshape(m, T, N)
+        strings nm = array(N)
+        matrix uu = {$unit}
+        loop i=1..N
+            nm[i] = sprintf("unit %d", uu[(i-1)*T+1])
+            if rows(code) > 0
+                scalar c = code[(i-1)*T+1]
+                if ok(c)
+                    nm[i] = who[c]
+                endif
+            endif
+        endloop
+        D.names = nm
+        D.lab = exuber_labels($t1-1, T)
+        D.var = varname(Y[1])
+    else
+        if $datatype == 1 && $pd == 1
+            printf "%s: time-series or panel data are needed (see Data, Dataset structure)\n", fn
+            funcerr "time-series data needed"
+        endif
+        D.X = zeros($nobs, nelem(Y))
+        loop i=1..nelem(Y)
+            series s = Y[i]
+            D.X[,i] = exuber_values(s)
+        endloop
+        D.names = exists(called) ? called : varnames(Y)
+        D.lab = exuber_labels($t1-1, $nobs)
+    endif
+    D.N = cols(D.X)
+    D.T = rows(D.X)
+    scalar kind = 0
+    D.x = exuber_xaxis(D.lab, &kind)
+    D.xkind = kind
+    # first and last valid observation of each series
+    D.a = zeros(D.N,1)
+    D.b = zeros(D.N,1)
+    loop j=1..D.N
+        matrix g = selifr(seq(1,D.T)', ok(D.X[,j]))
+        string nj = D.names[j]
+        if rows(g) < 15
+            printf "%s: '%s' has fewer than 15 observations\n", fn, nj
+            funcerr "too few observations"
+        endif
+        D.a[j] = g[1]
+        D.b[j] = g[rows(g)]
+        if D.b[j] - D.a[j] + 1 != rows(g)
+            printf "%s: '%s' has missing values inside the sample\n", fn, nj
+            funcerr "missing values inside the sample"
+        endif
+        if maxc(D.X[g,j]) == minc(D.X[g,j])
+            printf "%s: '%s' is constant\n", fn, nj
+            funcerr "constant series"
+        endif
+        matrix dy = D.X[g[2]:g[rows(g)],j] - D.X[g[1]:g[rows(g)]-1,j]
+        if maxc(dy) - minc(dy) <= 1e-9 * maxc(abs(dy))
+            printf "%s: '%s' is an exact straight line; the tests need some variation around it\n", fn, nj
+            funcerr "no variation around the trend"
+        endif
+    endloop
+    return D
+end function
+
+function bundle exuber_result (string kind, const bundle D)
+    # what every result keeps about the data
+    bundle b = _(kind = kind, N = D.N, T = D.T)
+    b.names = D.names
+    b.var = D.var
+    b.lab = D.lab
+    b.x = D.x
+    b.xkind = D.xkind
+    b.panel = D.panel
+    return b
+end function
+
+function void exuber_need (const bundle b, string kinds, string fn, string from)
+    # stop unless b is a result of the right function
+    string k = ""
+    if inbundle(b, "kind") == typeof("")
+        k = b.kind
+    endif
+    if strlen(k) == 0 || !instring(sprintf(" %s ", kinds), sprintf(" %s ", k))
+        printf "%s: the first argument must be a result of %s\n", fn, from
+        funcerr "wrong kind of bundle"
+    endif
+end function
+
+function string exuber_date (const strings lab, scalar t)
+    if !ok(t)
+        return "-"
+    elif t < 1 || t > nelem(lab)
+        return "-"
+    endif
+    return lab[t]
+end function
+
+function string exuber_test_title (string t)
+    if t == "psy"
+        return "Recursive ADF tests with a constant (Phillips, Shi and Yu 2015)"
+    elif t == "time"
+        return "Time-transformed tests, robust to changing volatility (Kurozumi et al. 2023)"
+    elif t == "kernel"
+        return "Kernel-purged tests, robust to changing volatility (Harvey et al. 2025)"
+    elif t == "sbz"
+        return "Weighted tests with kernel volatility (Harvey, Leybourne and Zu 2019)"
+    elif t == "sign"
+        return "Sign-based tests (Harvey, Leybourne and Zu 2020)"
+    elif t == "signdm"
+        return "Sign-based tests, demeaned (Harvey, Leybourne and Zu 2020)"
+    endif
+    return "Common bubble: tests on the first principal component (Chen et al. 2023)"
+end function
+
+function string exuber_crit_title (string c)
+    if c == "mc"
+        return "Monte Carlo"
+    elif c == "wild"
+        return "wild bootstrap"
+    elif c == "wildps"
+        return "wild bootstrap of Phillips and Shi (2020)"
+    elif c == "table"
+        return "ready-made table"
+    endif
+    return "sieve bootstrap"
+end function
+
+function void exuber_print_episodes (const matrix E, const strings lab, bool dir)
+    if rows(E) == 0
+        print "    none"
+        return
+    endif
+    printf "    %-12s%-12s%-14s%8s%s\n", "start", "peak", "end", "length", dir ? "   direction" : ""
+    loop i=1..rows(E)
+        string a = exuber_date(lab, E[i,1])
+        string b = exuber_date(lab, E[i,2])
+        string c = E[i,6] ? "still running" : exuber_date(lab, E[i,3])
+        printf "    %-12s%-12s%-14s%8d%s\n", a, b, c, E[i,4], \
+               !dir ? "" : (E[i,5] > 0 ? "   up" : "   down")
+    endloop
+end function
+
+# ---------------------------------------------------------------------
+# 13. exuber(): the recursive tests, critical values and dates
+# ---------------------------------------------------------------------
+
+function void exuber_print_main (const bundle b)
+    printf "\n%s\n", exuber_test_title(b.test)
+    printf "Critical values: %s, %d draws", exuber_crit_title(b.crit), b.crit == "table" ? 5000 : b.draws
+    if b.lags > 0
+        printf "; %d lag%s", b.lags, b.lags == 1 ? "" : "s"
+    endif
+    printf "\n"
+    if b.tb > 0
+        printf "The same critical value at every date: false alarms are controlled over %d observations\n", b.tb
+    elif b.tb < 0
+        print "The same critical value at every date: false alarms are controlled over two years"
+    endif
+    scalar q = 100*b.level
+    loop i=1..nelem(b.S)
+        bundle s = b.S[i]
+        string n1 = exuber_date(b.lab, s.t0+1)
+        string n2 = exuber_date(b.lab, s.t0+rows(s.y))
+        printf "\n%s, %s - %s (T = %d, smallest window %d)\n", s.name, n1, n2, rows(s.y), s.minw
+        printf "%12s%10s%10s%10s%10s%10s\n", "", "statistic", "90%", "95%", "99%", "p-value"
+        strings nm = defarray("ADF", "SADF", "GSADF")
+        loop k=1..3
+            string pv = ok(s.pval[k]) ? sprintf("%.3f", s.pval[k]) : "-"
+            printf "    %-8s%10.3f%10.3f%10.3f%10.3f%10s\n", nm[k], s.stat[k], \
+                   s.cv[k,1], s.cv[k,2], s.cv[k,3], pv
+        endloop
+        if b.date_by == "svadf"
+            printf "  Explosive period (log(t)/10 to start, log(t)/2 to end; a second opinion):\n"
+            exuber_print_episodes(s.episodes, b.lab, 1)
+        elif s.reject
+            printf "  Explosive periods (%d%% level", q
+            if b.min_length > 0
+                printf ", at least %d observations", b.min_length
+            endif
+            printf "):\n"
+            exuber_print_episodes(s.episodes, b.lab, 1)
+        else
+            printf "  No bubble at the %d%% level: %s does not reject.\n", q, \
+                   b.date_by == "sadf" ? "SADF" : "GSADF"
+        endif
+    endloop
+    if inbundle(b, "P")
+        bundle p = b.P
+        printf "\nPanel of %d series (Pavlidis et al. 2016), sieve bootstrap, %d draws", b.N, b.draws
+        if p.lags > 0
+            printf ", %d lag%s", p.lags, p.lags == 1 ? "" : "s"
+        endif
+        printf "\n%12s%10s%10s%10s%10s%10s\n", "", "statistic", "90%", "95%", "99%", "p-value"
+        printf "    %-8s%10.3f%10.3f%10.3f%10.3f%10.3f\n", "GSADF", p.stat, p.cv[1], p.cv[2], p.cv[3], p.pval
+        if p.reject
+            printf "  Periods of exuberance in the panel (%d%% level):\n", q
+            exuber_print_episodes(p.episodes, b.lab, 0)
+        else
+            printf "  No exuberance in the panel at the %d%% level.\n", q
+        endif
+    endif
+    printf "\n"
+end function
+
+function scalar exuber_peryear (void)
+    # observations in a year
+    scalar p = $datatype == 3 ? $panelpd : $pd
+    if p == 5
+        return 260
+    elif p == 6
+        return 312
+    elif p == 7
+        return 365
+    endif
+    return xmax(p, 1)
+end function
+
+function void exuber_find_periods (bundle *b)
+    # the decision and the explosive periods of every series, from the
+    # statistics and critical values that are already there
+    string fn = "exuber"
+    scalar li = exuber_level_index(b.level, fn)
+    scalar sadf = b.date_by == "sadf"
+    scalar k = sadf ? 2 : 3
+    scalar ns = nelem(b.S)
+    bundles S = array(ns)
+    loop j=1..ns
+        bundle s = b.S[j]
+        scalar z = s.first - s.t0 - 1
+        matrix E = {}
+        s.reject = 0
+        if !ok(s.stat[k]) || !ok(s.cv[k,li])
+            if b.date_by != "svadf"
+                string nj = s.name
+                exuber_flat(nj, fn)
+            endif
+        else
+            s.reject = s.stat[k] >= s.cv[k,li]
+        endif
+        if b.date_by == "svadf"
+            E = exuber_episodes_svadf(s.badf, z, b.min_length, s.y)
+        elif s.reject
+            if sadf
+                E = exuber_episodes(s.badf, s.badf_cv[,li], z, b.min_length, s.y)
+            else
+                E = exuber_episodes(s.bsadf, s.bsadf_cv[,li], z, b.min_length, s.y)
+            endif
+        endif
+        if rows(E) > 0
+            E[,1:3] = E[,1:3] .+ s.t0
+        endif
+        s.episodes = E
+        S[j] = s
+    endloop
+    b.S = S
+    if inbundle(b, "P")
+        bundle p = b.P
+        if !ok(p.stat) || !ok(p.cv[li])
+            exuber_flat("one of the series", fn)
+        endif
+        p.reject = p.stat >= p.cv[li]
+        matrix E = {}
+        if p.reject
+            E = exuber_episodes(p.bsadf, p.bsadf_cv[,li], p.first - p.t0 - 1, b.min_length, p.level_series)
+            if rows(E) > 0
+                E[,1:3] = E[,1:3] .+ p.t0
+            endif
+        endif
+        p.episodes = E
+        b.P = p
+    endif
+end function
+
+function bundle exuber (const list Y "series to test", bundle opts[null] "options")
+    bundle o = exuber_defaults("test")
+    if exists(opts)
+        o = exuber_options(opts, o, "exuber")
+    endif
+    string fn = "exuber"
+    exuber_choice(o, "test", defarray("psy", "time", "kernel", "sbz", "sign", "signdm", "common"), fn)
+    exuber_choice(o, "crit", defarray("auto", "mc", "wild", "wildps", "table"), fn)
+    exuber_choice(o, "date_by", defarray("gsadf", "sadf", "svadf"), fn)
+    exuber_choice(o, "multiplier", defarray("normal", "rademacher", "skewed"), fn)
+    exuber_choice(o, "lag_select", defarray("fixed", "aic", "bic"), fn)
+    exuber_choice(o, "kernel", defarray("", "gaussian", "uniform"), fn)
+    exuber_range(o, "lags", 0, 24, 1, fn)
+    exuber_range(o, "window", 0, 1e6, 1, fn)
+    exuber_range(o, "draws", 19, 1e6, 1, fn)
+    exuber_range(o, "min_length", -1, 1e6, 1, fn)
+    exuber_range(o, "bandwidth", 0, 10, 0, fn)
+    exuber_range(o, "tb", -1, 1e6, 1, fn)
+    exuber_level_index(o.level, fn)
+    string cv = o.crit
+    if cv == "auto"
+        cv = o.test == "sbz" ? "wild" : "mc"
+    endif
+    scalar plain = o.test == "psy"
+    if o.test == "sbz" && cv != "wild"
+        funcerr "exuber: test = sbz needs crit = wild"
+    elif !plain && o.test != "sbz" && cv != "mc"
+        funcerr "exuber: this test has its own simulated critical values; leave out crit"
+    elif !plain && o.lags > 0
+        funcerr "exuber: lags are available with test = psy only"
+    elif !plain && o.panel
+        funcerr "exuber: the panel test is available with test = psy only"
+    endif
+    bundle D = exuber_data(Y, fn)
+    if o.panel || o.test == "common"
+        if D.N < 2
+            funcerr "exuber: at least two series are needed"
+        elif minc(D.a) != maxc(D.a) || minc(D.b) != maxc(D.b)
+            funcerr "exuber: all series must cover the same dates"
+        endif
+    endif
+    if exists(opts) && o.verbose
+        scalar kw = o.test == "time" || o.test == "kernel" || o.test == "sbz"
+        exuber_unused(opts, "kernel", kw, "test = time, kernel or sbz", fn)
+        exuber_unused(opts, "bandwidth", kw, "test = time, kernel or sbz", fn)
+        exuber_unused(opts, "multiplier", cv == "wild", "crit = wild", fn)
+        exuber_unused(opts, "lag_select", o.panel || cv == "wildps", "panel = 1 or crit = wildps", fn)
+        exuber_unused(opts, "tb", cv == "wildps", "crit = wildps", fn)
+        exuber_unused(opts, "draws", cv != "table" || o.panel, "simulated critical values", fn)
+    endif
+    if ok(o.seed)
+        set seed o.seed
+    endif
+    bundle b = exuber_result("test", D)
+    b.test = o.test
+    b.crit = cv
+    b.level = o.level
+    b.draws = o.draws
+    b.lags = o.lags
+    b.date_by = o.date_by
+    b.min_length = o.min_length < 0 ? round(log(D.T)) : o.min_length
+    b.tb = cv == "wildps" ? o.tb : 0
+    matrix X = D.X
+    strings names = D.names
+    matrix A = D.a
+    matrix B = D.b
+    if o.test == "common"
+        matrix ld = {}
+        matrix sh = {}
+        matrix F = exuber_pc(D.X[A[1]:B[1],], &ld, &sh)
+        X = F[,1]
+        b.loadings = ld[,1]
+        b.share = sh[1]
+        # all components, to look at
+        b.components = F
+        b.shares = sh
+        b.members = D.names
+        names = defarray("first principal component")
+        X = (A[1] > 1 ? zeros(A[1]-1,1) : {}) | X
+        A = A[1]
+        B = B[1]
+    endif
+    scalar ns = cols(X)
+    # equal-length series share one set of simulated critical values
+    scalar shared = cv == "mc" && o.test != "time" && minc(B-A) == maxc(B-A)
+    scalar nrun = o.test == "common" ? 0 : (shared ? 1 : ns)
+    bundles S = array(ns)
+    bundle cc
+    loop j=1..ns
+        matrix y = X[A[j]:B[j],j]
+        scalar Tj = rows(y)
+        exuber_window(o.window, o.lags, o.test == "kernel" ? Tj - 1 : Tj, names[j], fn)
+        bundle r = exuber_path(y, o.test == "common" ? "psy" : o.test, o.window, o.lags, o.kernel, o.bandwidth)
+        r.name = names[j]
+        if !ok(r.gsadf)
+            string nj = names[j]
+            exuber_flat(nj, fn)
+        endif
+        if o.test == "common"
+            cc = exuber_cv_common(Tj, D.N, r.minw, o.draws, o.verbose)
+        elif !shared || j == 1
+            scalar tb = b.tb
+            if tb < 0
+                # two years after the smallest window (Phillips and Shi 2020)
+                tb = r.minw + 2*exuber_peryear() - 1
+            endif
+            if tb > 0 && (tb <= r.minw + o.lags || tb > Tj)
+                string nj = names[j]
+                printf "exuber: tb = %d does not suit '%s'; it must be from %d to %d here\n", tb, nj, r.minw+o.lags+1, Tj
+                funcerr "invalid option value"
+            endif
+            cc = exuber_cv_series(y, r, o.test, cv, o.draws, o.multiplier, o.lag_select, tb, (j-1)*o.draws, nrun*o.draws, o.verbose)
+        endif
+        bundle s = _(kind = "series")
+        s.name = names[j]
+        s.y = y
+        s.t0 = A[j] - 1
+        s.T = Tj
+        s.minw = r.minw
+        s.lag = o.lags
+        s.stat = r.adf ~ r.sadf ~ r.gsadf
+        s.badf = r.badf
+        s.bsadf = r.bsadf
+        s.cv = cc.stat
+        s.badf_cv = cc.badf
+        s.bsadf_cv = cc.bsadf
+        s.draws = cc.draws
+        s.pval = exuber_pvals(cc.draws, s.stat)
+        scalar z = r.skip + r.minw + o.lags
+        s.first = s.t0 + z + 1
+        S[j] = s
+    endloop
+    b.S = S
+    if o.panel
+        matrix Z = X[A[1]:B[1],]
+        scalar L = o.lags
+        if o.lag_select != "fixed"
+            L = 0
+            loop j=1..ns
+                L = xmax(L, exuber_lagselect(Z[,j], o.lags, o.lag_select))
+            endloop
+        endif
+        scalar m = exuber_window(o.window, L, rows(Z), names[1], fn)
+        matrix bs = zeros(rows(Z)-m-L,1)
+        loop j=1..ns
+            matrix ba = {}
+            bs += exuber_path_adf_exact(Z[,j], m, L, &ba) ./ ns
+        endloop
+        bundle c = exuber_cv_panel(Z, names, m, L, o.draws, o.verbose)
+        bundle p = _(stat = maxc(bs, 1), bsadf = bs, cv = c.stat, bsadf_cv = c.bsadf, lags = L)
+        p.draws = c.draws
+        p.pval = exuber_pvals(c.draws, {p.stat})[1]
+        p.first = A[1] + m + L
+        matrix Zm = meanr(Z)
+        p.level_series = Zm
+        p.t0 = A[1] - 1
+        b.P = p
+    endif
+    exuber_find_periods(&b)
+    if o.verbose
+        exuber_progress_end()
+        exuber_print_main(b)
+    endif
+    return b
+end function
+
+function bundle exuber_redate (const bundle b "result of exuber()", bundle opts "options")
+    # the same test read again: another level, rule or minimum length
+    string fn = "exuber_redate"
+    exuber_need(b, "test", fn, "exuber()")
+    bundle d = _(level = b.level, date_by = b.date_by, min_length = b.min_length)
+    d = d + _(verbose = 1)
+    bundle o = exuber_options(opts, d, fn)
+    exuber_choice(o, "date_by", defarray("gsadf", "sadf", "svadf"), fn)
+    exuber_range(o, "min_length", -1, 1e6, 1, fn)
+    exuber_level_index(o.level, fn)
+    bundle r = b
+    r.level = o.level
+    r.date_by = o.date_by
+    r.min_length = o.min_length < 0 ? round(log(b.T)) : o.min_length
+    exuber_find_periods(&r)
+    if o.verbose
+        exuber_print_main(r)
+    endif
+    return r
+end function
+
+function matrix exuber_marks (const matrix E, scalar first, scalar last, int T)
+    # 0/1 over the T dates: 1 in the periods E, missing outside first..last
+    matrix v = NA * ones(T,1)
+    v[first:last] = 0
+    loop k=1..rows(E)
+        v[E[k,1]:(E[k,6] ? E[k,3] : E[k,3]-1)] = 1
+    endloop
+    return v
+end function
+
+function series exuber_place (const bundle b, const matrix V, string fn)
+    # A result as a series of the open dataset. V has one row per date that
+    # was tested and one column, or one column per unit with panel data.
+    # Dates are matched by their labels, so the sample may have changed.
+    series d = NA
+    scalar first = $t1
+    scalar last = first + $nobs - 1
+    if b.panel != ($datatype == 3)
+        printf "%s: the dataset is not the one that was tested\n", fn
+        funcerr "wrong dataset"
+    endif
+    if b.panel
+        if $pd != b.T || $nobs != b.N * b.T
+            printf "%s: set the sample to the one that was tested\n", fn
+            funcerr "wrong sample"
+        endif
+        loop k=1..b.N
+            scalar c = cols(V) == 1 ? 1 : k
+            loop j=1..b.T
+                d[first-1 + (k-1)*b.T + j] = V[j,c]
+            endloop
+        endloop
+        return d
+    endif
+    # position of the first current date among the tested ones, or the reverse
+    strings lab = b.lab
+    scalar p = exuber_find(lab, obslabel(first))
+    scalar shift = NA
+    if p > 0
+        shift = first - p
+    else
+        loop j=first..last
+            if obslabel(j) == lab[1]
+                shift = j - 1
+                break
+            endif
+        endloop
+    endif
+    if !ok(shift)
+        printf "%s: none of the dates that were tested is in the sample\n", fn
+        funcerr "wrong sample"
+    endif
+    loop j=first..last
+        p = j - shift
+        if p >= 1 && p <= b.T
+            d[j] = V[p,1]
+        endif
+    endloop
+    return d
+end function
+
+function series exuber_dummy (const bundle b "result of exuber()", int i[1::1] "which series")
+    # 1 in the explosive periods, 0 on the other dates that were tested,
+    # missing elsewhere. With panel data all units are filled.
+    exuber_need(b, "test", "exuber_dummy", "exuber()")
+    return exuber_series(b, "bubble", i)
+end function
+
+function series exuber_series (const bundle b "result of exuber(), exuber_test() or exuber_monitor()",
+                               string what "bsadf, badf, bsadf_cv, badf_cv, above, bubble, ...",
+                               int i[1::1] "which series")
+    # a sequence of the result as a series of the dataset
+    string fn = "exuber_series"
+    exuber_need(b, "test single monitor", fn, "exuber(), exuber_test() or exuber_monitor()")
+    strings K = array(0)
+    if b.kind == "test"
+        K = defarray("bsadf", "badf", "bsadf_cv", "badf_cv", "above", "bubble")
+        if inbundle(b, "P")
+            K = K + defarray("panel", "panel_cv", "panel_bubble")
+        endif
+        if inbundle(b, "components")
+            K += "component"
+        endif
+    elif b.kind == "monitor"
+        K = defarray("statistic", "boundary", "alarm")
+    else
+        if !inbundle(b.S[1], "path")
+            printf "%s: method %s has one number per series, no sequence over time\n", fn, b.method
+            funcerr "nothing to return"
+        endif
+        K = defarray("statistic")
+    endif
+    exuber_choice(_(what = what), "what", K, fn)
+    scalar ns = nelem(b.S)
+    scalar whole = instring(what, "panel") || what == "component"
+    if !whole && !b.panel && i > ns
+        printf "%s: series %d asked for, but the result has %d\n", fn, i, ns
+        funcerr "no such series"
+    elif what == "component" && i > cols(b.components)
+        printf "%s: component %d asked for, but there are %d\n", fn, i, cols(b.components)
+        funcerr "no such component"
+    endif
+    scalar nc = whole ? 1 : (b.panel ? ns : 1)
+    matrix V = NA * ones(b.T, nc)
+    loop c=1..nc
+        if whole
+            if what == "component"
+                scalar f = b.S[1].t0
+                V[f+1:f+rows(b.components),1] = b.components[,i]
+            else
+                bundle p = b.P
+                scalar m = rows(p.bsadf)
+                if what == "panel"
+                    V[p.first:p.first+m-1,1] = p.bsadf
+                elif what == "panel_cv"
+                    V[p.first:p.first+m-1,1] = p.bsadf_cv[,exuber_level_index(b.level, fn)]
+                else
+                    V[,1] = exuber_marks(p.episodes, p.t0+1, p.t0+rows(p.level_series), b.T)
+                endif
+            endif
+            break
+        endif
+        bundle s = b.S[b.panel ? c : i]
+        matrix v = {}
+        if b.kind == "test"
+            scalar li = exuber_level_index(b.level, fn)
+            if what == "bubble"
+                V[,c] = exuber_marks(s.episodes, s.t0+1, s.t0+rows(s.y), b.T)
+                continue
+            elif what == "bsadf"
+                v = s.bsadf
+            elif what == "badf"
+                v = s.badf
+            elif what == "bsadf_cv"
+                v = s.bsadf_cv[,li]
+            elif what == "badf_cv"
+                v = s.badf_cv[,li]
+            else
+                v = b.date_by == "gsadf" ? s.bsadf - s.bsadf_cv[,li] : s.badf - s.badf_cv[,li]
+            endif
+        elif what == "alarm"
+            matrix E = {}
+            if ok(s.alarm)
+                E = {s.alarm, s.alarm, s.t0+s.T, 0, 1, 1}
+            endif
+            V[,c] = exuber_marks(E, s.t0+1, s.t0+s.T, b.T)
+            continue
+        elif what == "boundary"
+            v = s.bound
+        elif b.kind == "monitor"
+            v = s.stat
+        else
+            v = s.path[,1]
+        endif
+        V[s.first:s.first+rows(v)-1,c] = v
+    endloop
+    return exuber_place(b, V, fn)
+end function
+
+# ---------------------------------------------------------------------
+# 13b. exuber_critical(): critical values for a sample size, without data
+# ---------------------------------------------------------------------
+
+function bundle exuber_critical (int n[15::100] "observations", bundle opts[null] "options")
+    string fn = "exuber_critical"
+    bundle o = exuber_defaults("critical")
+    if exists(opts)
+        o = exuber_options(opts, o, fn)
+    endif
+    exuber_choice(o, "test", defarray("psy", "time", "sign", "signdm", "common"), fn)
+    exuber_choice(o, "crit", defarray("mc", "table"), fn)
+    exuber_range(o, "lags", 0, 24, 1, fn)
+    exuber_range(o, "window", 0, 1e6, 1, fn)
+    exuber_range(o, "draws", 19, 1e6, 1, fn)
+    exuber_range(o, "nseries", 2, 500, 1, fn)
+    if o.test != "psy" && (o.lags > 0 || o.crit == "table")
+        funcerr "exuber_critical: lags and the ready-made table are for test = psy"
+    endif
+    if exists(opts) && o.verbose
+        exuber_unused(opts, "nseries", o.test == "common", "test = common", fn)
+        exuber_unused(opts, "draws", o.crit == "mc", "crit = mc", fn)
+    endif
+    if ok(o.seed)
+        set seed o.seed
+    endif
+    scalar m = exuber_window(o.window, o.lags, n, sprintf("%d observations", n), fn)
+    bundle c
+    if o.test == "common"
+        c = exuber_cv_common(n, o.nseries, m, o.draws, o.verbose)
+    else
+        scalar P = n - m - o.lags
+        bundle r = _(T = n, minw = m, lag = o.lags)
+        r.name = "critical"
+        r.bsadf = zeros(P,1)
+        r.rowmap = seq(1,P)'
+        c = exuber_cv_series({}, r, o.test, o.crit, o.draws, "normal", "fixed", 0, 0, o.draws, o.verbose)
+    endif
+    c.kind = "critical"
+    c.n = n
+    c.minw = m
+    c.lags = o.lags
+    c.test = o.test
+    c.crit = o.crit
+    c.ndraws = o.crit == "table" ? 5000 : o.draws
+    matrix st = c.stat
+    rnameset(st, "ADF SADF GSADF")
+    cnameset(st, "90% 95% 99%")
+    c.stat = st
+    if o.verbose
+        exuber_progress_end()
+        exuber_print_critical(c)
+    endif
+    return c
+end function
+
+function void exuber_print_critical (const bundle c)
+    printf "\n%s\n", exuber_test_title(c.test)
+    printf "Critical values for %d observations (%s, %d draws), smallest window %d", c.n, exuber_crit_title(c.crit), c.ndraws, c.minw
+    if c.lags > 0
+        printf ", %d lag%s", c.lags, c.lags == 1 ? "" : "s"
+    endif
+    printf "\n%12s%10s%10s%10s\n", "", "90%", "95%", "99%"
+    strings nm = defarray("ADF", "SADF", "GSADF")
+    loop k=1..3
+        printf "    %-8s%10.3f%10.3f%10.3f\n", nm[k], c.stat[k,1], c.stat[k,2], c.stat[k,3]
+    endloop
+    printf "Date by date: .bsadf and .badf, one row per date from observation %d on.\n\n", c.minw + c.lags + 1
+end function
+
+# ---------------------------------------------------------------------
+# 14. exuber_test(): tests on the whole sample
+# ---------------------------------------------------------------------
+
+function bundle exuber_test (const list Y "series to test", bundle opts[null] "options")
+    bundle o = exuber_defaults("single")
+    string fn = "exuber_test"
+    if exists(opts)
+        o = exuber_options(opts, o, fn)
+    endif
+    exuber_choice(o, "method", defarray("lbi", "quantile", "ssu", "gssu", "cs", "gcs", "cssq", "gcssq", "union", "root", "root_cauchy"), fn)
+    exuber_choice(o, "kernel", defarray("", "gaussian", "uniform"), fn)
+    exuber_range(o, "tau", 0, 0.99, 0, fn)
+    exuber_range(o, "draws", 19, 1e6, 1, fn)
+    exuber_range(o, "window", 0, 1e6, 1, fn)
+    string m = o.method
+    scalar li = 0
+    if instring(" ssu gssu cs gcs cssq gcssq ", sprintf(" %s ", m))
+        # critical values from the tables of the paper
+        li = exuber_level_index(o.level, fn)
+    else
+        exuber_level_free(o.level, fn)
+    endif
+    matrix tgrid = exuber_grid(o.tau_grid, "tau_grid", 0.01, 0.99, fn)
+    if ok(o.seed)
+        set seed o.seed
+    endif
+    bundle D = exuber_data(Y, fn)
+    if exists(opts) && o.verbose
+        bundle uses = _(window = "ssu gssu union", tau = "quantile", tau_grid = "quantile", union = "ssu gssu")
+        uses = uses + _(kernel = "union", bandwidth = "union", draws = "quantile ssu gssu union")
+        exuber_unused_by(opts, uses, m, fn)
+    endif
+    bundle b = exuber_result("single", D)
+    b.method = m
+    b.level = o.level
+    b.draws = o.draws
+    matrix R = {}
+    bundles S = array(D.N)
+    string title = ""
+    string head = ""
+    matrix QD = {}
+    scalar Tq = 0
+    loop j=1..D.N
+        matrix y = D.X[D.a[j]:D.b[j],j]
+        scalar T = rows(y)
+        bundle s = _(t0 = D.a[j]-1, y = y)
+        s.name = D.names[j]
+        if m == "lbi"
+            title = "Locally best invariant test (Breitung and Diegel 2025)"
+            matrix d = y[2:T] - y[1:T-1]
+            scalar st = (y[T]-y[1]) / sqrt(sumc(d.^2))
+            R |= st ~ invcdf(z, o.level) ~ (1 - cnorm(st))
+        elif m == "quantile"
+            title = "Quantile regression test (Wu, Shi and Wu 2025)"
+            matrix d = y[2:T] - y[1:T-1]
+            scalar tau = o.tau
+            if tau <= 0
+                matrix tg = rows(tgrid) > 0 ? tgrid : 0.2 + 0.05*seq(0,12)'
+                matrix ob = tg
+                loop i=1..rows(tg)
+                    ob[i] = tg[i]*(1-tg[i]) / exuber_dens_at(d, tg[i])^2
+                endloop
+                tau = tg[iminc(ob)]
+            endif
+            if T != Tq
+                # Dickey-Fuller t-ratios under the null
+                QD = zeros(o.draws,1)
+                loop i=1..o.draws
+                    matrix w = cum(mnormal(T,1))
+                    matrix ba = {}
+                    exuber_path_adf(w, T-1, 0, &ba)
+                    QD[i] = ba[1]
+                endloop
+                Tq = T
+            endif
+            scalar dl = exuber_qdelta(y, tau)
+            if !ok(dl)
+                exuber_flat(s.name, fn)
+            endif
+            matrix u = sqrt(1-dl^2)*mnormal(o.draws,1) + dl*QD
+            scalar st = exuber_qstat(y, tau)
+            R |= st ~ exuber_quant(u, {o.level}) ~ meanc(u .> st) ~ tau ~ dl
+        elif m == "ssu" || m == "gssu"
+            title = m == "ssu" ? "Stochastic unit root test, SSU (Kurozumi and Nishi 2025)" : \
+                    "Generalised stochastic unit root test, GSSU (Kurozumi and Nishi 2025)"
+            scalar w = o.window
+            if w <= 0
+                w = m == "ssu" ? exuber_minwin(T) : floor(T*(-0.004 + 2.24/sqrt(T)))
+            endif
+            exuber_window(w, 0, T, s.name, fn, 5)
+            matrix p = exuber_ssu_path(y, w, m == "gssu")
+            scalar st = maxc(p, 1)
+            scalar cr = exuber_kn_table(m)[li]
+            matrix row = st ~ cr ~ NA
+            if o.union
+                matrix ba = {}
+                scalar mw = exuber_minwin(T)
+                matrix bs = exuber_path_adf_exact(y, mw, 0, &ba)
+                scalar ad = m == "ssu" ? maxc(ba, 1) : maxc(bs, 1)
+                matrix g = zeros(o.draws,1)
+                loop i=1..o.draws
+                    bs = exuber_path_adf(cum(mnormal(T,1)), mw, 0, &ba)
+                    g[i] = m == "ssu" ? maxc(ba) : maxc(bs)
+                endloop
+                scalar ca = exuber_quant(g, {o.level})
+                scalar un = xmax(ad/ca, st/cr)
+                row ~= ad ~ ca ~ un ~ exuber_kn_table(m == "ssu" ? "ur" : "gur")[li]
+            endif
+            R |= row
+            s.path = p
+            s.first = s.t0 + w + 1
+            s.bound = cr
+        elif m == "cs" || m == "gcs" || m == "cssq" || m == "gcssq"
+            title = "CUSUM bubble test (Kurozumi and Nishi 2025)"
+            if m == "gcs"
+                title = "Generalised CUSUM bubble test (Kurozumi and Nishi 2025)"
+            elif m == "cssq"
+                title = "CUSUM of squares bubble test (Kurozumi and Nishi 2025)"
+            elif m == "gcssq"
+                title = "Generalised CUSUM of squares bubble test (Kurozumi and Nishi 2025)"
+            endif
+            matrix p = exuber_cusum_path(y, m)
+            matrix tb = exuber_kn_table(m)
+            R |= maxc(p[,1]) ~ tb[1,li] ~ (cols(p) > 1 ? minc(p[,2]) ~ tb[2,li] : {NA, NA})
+            s.path = p
+            s.first = s.t0 + 2
+            s.bound = tb[,li]
+        elif m == "union"
+            title = "Union of supADF and weighted supBZ (Harvey, Leybourne and Zu 2019)"
+            scalar w = exuber_window(o.window, 0, T, s.name, fn)
+            matrix d = y[2:T] - y[1:T-1]
+            matrix s2 = exuber_spotvol(d, o.kernel == "" ? "gaussian" : o.kernel, o.bandwidth)
+            matrix ba = {}
+            exuber_path_adf_exact(y, w, 0, &ba)
+            scalar df = maxc(ba, 1)
+            exuber_path_df(y, w, s2, &ba, 1)
+            scalar bz = maxc(ba, 1)
+            scalar hard = exuber_hard(y, w, 0)
+            matrix G = zeros(o.draws,2)
+            loop i=1..o.draws
+                matrix ys = 0 | cum(mnormal(T-1,1) .* d)
+                exuber_path_any(ys, w, 0, &ba, hard)
+                G[i,1] = maxc(ba, 1)
+                exuber_path_df(ys, w, s2, &ba, hard)
+                G[i,2] = maxc(ba, 1)
+                if o.verbose
+                    exuber_progress((j-1)*o.draws+i, D.N*o.draws)
+                endif
+            endloop
+            G = selifr(G, sumr(ok(G)) .= 2)
+            if rows(G) < 10 || !ok(df + bz)
+                exuber_flat(s.name, fn)
+            endif
+            matrix q95 = exuber_quant(G, {0.95})
+            scalar k = q95[1]/q95[2]
+            matrix ub = (G[,1] .> k*G[,2]) ? G[,1] : k*G[,2]
+            scalar un = xmax(df, k*bz)
+            matrix ql = exuber_quant(G ~ ub, {o.level})
+            R |= df ~ ql[1] ~ meanc(G[,1] .> df) ~ bz ~ ql[2] ~ meanc(G[,2] .> bz) ~ un ~ ql[3] ~ meanc(ub .> un)
+        else
+            title = m == "root" ? "Root of the series, normal interval (Guo, Sun and Wang 2019)" : \
+                    "Root of the series, Cauchy interval (Phillips and Magdalinos 2007)"
+            R |= exuber_root(y, o.level, m == "root" ? "normal" : "cauchy")
+        endif
+        if !ok(R[rows(R),1])
+            exuber_flat(s.name, fn)
+        endif
+        S[j] = s
+    endloop
+    b.S = S
+    b.title = title
+    b.results = R
+    if m == "lbi" || m == "quantile"
+        b.reject = R[,1] .> R[,2]
+    elif m == "ssu" || m == "gssu"
+        b.reject = o.union ? R[,6] .> R[,7] : R[,1] .> R[,2]
+    elif m == "cs" || m == "gcs"
+        b.reject = R[,1] .> R[,2]
+    elif m == "cssq" || m == "gcssq"
+        b.reject = ((R[,1] .>= R[,2]) + (R[,3] .<= R[,4])) .> 0
+    elif m == "union"
+        b.reject = R[,7] .> R[,8]
+    else
+        b.reject = R[,4] .> 1
+    endif
+    b.has_union = o.union
+    if o.verbose
+        exuber_progress_end()
+        exuber_print_single(b)
+    endif
+    return b
+end function
+
+function void exuber_print_single (const bundle b)
+    string m = b.method
+    matrix R = b.results
+    scalar q = 100*b.level
+    scalar cw = exuber_colwidth(b.names)
+    string h = exuber_pad("series", cw)
+    printf "\n%s\n", b.title
+    if m == "lbi"
+        printf "%s%12s%12s%12s%10s\n", h, "statistic", sprintf("%g%%", q), "p-value", "bubble"
+    elif m == "quantile"
+        printf "%s%12s%12s%12s%8s%8s%10s\n", h, "statistic", sprintf("%g%%", q), "p-value", "tau", "delta", "bubble"
+    elif m == "ssu" || m == "gssu"
+        printf "%s%12s%12s", h, "statistic", sprintf("%g%%", q)
+        if b.has_union
+            printf "%12s%12s%12s%12s", m == "ssu" ? "SADF" : "GSADF", sprintf("%g%%", q), "union", sprintf("%g%%", q)
+        endif
+        printf "%10s\n", "bubble"
+    elif m == "cs" || m == "gcs"
+        printf "%s%12s%12s%10s\n", h, "largest", sprintf("%g%%", q), "bubble"
+    elif m == "cssq" || m == "gcssq"
+        printf "%s%12s%12s%12s%12s%10s\n", h, "largest", "upper", "smallest", "lower", "bubble"
+    elif m == "union"
+        printf "%s%10s%10s%10s%10s%10s%10s%10s\n", h, "supADF", "p-value", "supBZ", "p-value", "union", "p-value", "bubble"
+    else
+        printf "%s%10s%10s%12s%12s%14s%12s%12s\n", h, "root", "s.e.", "lower", "upper", "doubling time", "from", "to"
+    endif
+    loop i=1..rows(R)
+        string nm = exuber_pad(b.names[i], cw)
+        string v = b.reject[i] ? "yes" : "no"
+        if m == "lbi"
+            printf "%s%12.3f%12.3f%12.3f%10s\n", nm, R[i,1], R[i,2], R[i,3], v
+        elif m == "quantile"
+            printf "%s%12.3f%12.3f%12.3f%8.2f%8.2f%10s\n", nm, R[i,1], R[i,2], R[i,3], R[i,4], R[i,5], v
+        elif m == "ssu" || m == "gssu"
+            printf "%s%12.3f%12.3f", nm, R[i,1], R[i,2]
+            if b.has_union
+                printf "%12.3f%12.3f%12.3f%12.3f", R[i,4], R[i,5], R[i,6], R[i,7]
+            endif
+            printf "%10s\n", v
+        elif m == "cs" || m == "gcs"
+            printf "%s%12.3f%12.3f%10s\n", nm, R[i,1], R[i,2], v
+        elif m == "cssq" || m == "gcssq"
+            printf "%s%12.3f%12.3f%12.3f%12.3f%10s\n", nm, R[i,1], R[i,2], R[i,3], R[i,4], v
+        elif m == "union"
+            printf "%s%10.3f%10.3f%10.3f%10.3f%10.3f%10.3f%10s\n", nm, R[i,1], R[i,3], R[i,4], R[i,6], R[i,7], R[i,9], v
+        else
+            string dt = ok(R[i,6]) ? sprintf("%.1f", R[i,6]) : "-"
+            string dl = ok(R[i,7]) ? sprintf("%.1f", R[i,7]) : "-"
+            string du = ok(R[i,8]) ? sprintf("%.1f", R[i,8]) : "-"
+            string lo = ok(R[i,4]) ? sprintf("%.4f", R[i,4]) : "-"
+            string up = ok(R[i,5]) ? sprintf("%.4f", R[i,5]) : "-"
+            printf "%s%10.4f%10.4f%12s%12s%14s%12s%12s\n", nm, R[i,1], R[i,2], lo, up, dt, dl, du
+        endif
+    endloop
+    if m == "root" || m == "root_cauchy"
+        printf "The limits cover %g%%. A root above 1 is explosive; the doubling time is log(2)/log(root).\n", q
+    endif
+    printf "\n"
+end function
+
+# ---------------------------------------------------------------------
+# 15. exuber_root(): the root of every explosive period
+# ---------------------------------------------------------------------
+
+function matrix exuber_root_table (const bundle b "result of exuber()",
+                                scalar level[0.5:0.999:0.95] "confidence level",
+                                string type[null] "normal or cauchy",
+                                bool verbose[1] "print the table")
+    string tp = exists(type) ? type : "normal"
+    if tp != "normal" && tp != "cauchy"
+        funcerr "exuber_root_table: type must be normal or cauchy"
+    endif
+    exuber_need(b, "test", "exuber_root_table", "exuber()")
+    matrix R = {}
+    strings nm = array(nelem(b.S))
+    loop i=1..nelem(b.S)
+        nm[i] = b.S[i].name
+    endloop
+    scalar cw = exuber_colwidth(nm)
+    if verbose
+        printf "\nExplosive root of each period (%s interval, %g%%)\n", tp, 100*level
+        printf "%s%-11s%-14s%8s%9s%9s%12s\n", exuber_pad("series", cw), "start", "end", "root", "lower", "upper", "doubles in"
+    endif
+    loop i=1..nelem(b.S)
+        bundle s = b.S[i]
+        matrix E = s.episodes
+        loop k=1..rows(E)
+            scalar a = E[k,1] - s.t0
+            scalar e = E[k,6] ? rows(s.y) : E[k,3] - s.t0 - 1
+            if e - a < 2
+                continue
+            endif
+            matrix r = exuber_root(s.y[a:e], level, tp)
+            R |= i ~ E[k,1] ~ E[k,3] ~ r
+            if verbose
+                string d1 = exuber_date(b.lab, E[k,1])
+                string d2 = E[k,6] ? "still running" : exuber_date(b.lab, E[k,3])
+                string dt = ok(r[6]) ? sprintf("%.1f", r[6]) : "-"
+                printf "%s%-11s%-14s%8.4f%9.4f%9.4f%12s\n", exuber_pad(s.name, cw), d1, d2, r[1], r[4], r[5], dt
+            endif
+        endloop
+    endloop
+    if verbose
+        if rows(R) == 0
+            print "no explosive period of at least three observations"
+        endif
+        printf "\n"
+    endif
+    return R
+end function
+
+# ---------------------------------------------------------------------
+# 16. exuber_dates(): dating by least squares or reverse regression
+# ---------------------------------------------------------------------
+
+function void exuber_print_dates (const bundle b)
+    printf "\n%s\n", b.title
+    string m = b.method
+    scalar cw = exuber_colwidth(b.names)
+    string h = exuber_pad("series", cw)
+    if m == "recovery"
+        printf "%s%10s%10s%14s%14s\n", h, "GSADF", sprintf("%d%%", 100*b.level), "crisis starts", "recovery"
+        loop i=1..rows(b.dates)
+            string a = exuber_date(b.lab, b.dates[i,3])
+            string c = exuber_date(b.lab, b.dates[i,4])
+            printf "%s%10.3f%10.3f%14s%14s\n", exuber_pad(b.names[b.dates[i,1]], cw), b.info[i,1], b.info[i,2], a, c
+        endloop
+        print "(from the test on the reversed series; a second opinion, see the help)"
+        printf "\n"
+        return
+    endif
+    scalar knp = m == "knp"
+    scalar mod = m == "hls" || m == "hlw"
+    printf "%s%14s%14s%14s%s\n", h, "start", "peak", "recovery", knp ? "      root" : (mod ? "   model" : "")
+    loop i=1..rows(b.dates)
+        string a = exuber_date(b.lab, b.dates[i,2])
+        string p = exuber_date(b.lab, b.dates[i,3])
+        string c = exuber_date(b.lab, b.dates[i,4])
+        printf "%s%14s%14s%14s", exuber_pad(b.names[b.dates[i,1]], cw), a, p, c
+        if knp
+            printf "%10s", ok(b.info[i,1]) ? sprintf("%.4f", b.info[i,1]) : "-"
+        elif mod && b.info[i,1] > 0
+            printf "%8d", b.info[i,1]
+        endif
+        printf "\n"
+    endloop
+    if m == "hls" && minc(b.info[,1]) == 0
+        print "No dates: a bubble of this kind needs a later value above an earlier one."
+    endif
+    if mod
+        print "Model 1: bubble to the end of the sample; 2: bubble, then a random walk;"
+        print "3: bubble, then a collapse to the end; 4: bubble, collapse, random walk."
+    endif
+    print "These methods date a bubble but do not test for one: run exuber() first."
+    printf "\n"
+end function
+
+function bundle exuber_dates (const list Y "series to date", bundle opts[null] "options")
+    bundle o = exuber_defaults("dates")
+    string fn = "exuber_dates"
+    if exists(opts)
+        o = exuber_options(opts, o, fn)
+    endif
+    exuber_choice(o, "method", defarray("hls", "hlw", "pdc", "knp", "recovery"), fn)
+    exuber_choice(o, "kernel", defarray("", "gaussian", "uniform"), fn)
+    exuber_range(o, "trim", 0.01, 0.3, 0, fn)
+    exuber_range(o, "regimes", 3, 4, 1, fn)
+    exuber_range(o, "breaks", 1, 10, 1, fn)
+    exuber_range(o, "draws", 19, 1e6, 1, fn)
+    exuber_range(o, "lags", 0, 24, 1, fn)
+    exuber_range(o, "window", 0, 1e6, 1, fn)
+    exuber_range(o, "min_length", -1, 1e6, 1, fn)
+    exuber_range(o, "gap", 0, 1e6, 1, fn)
+    exuber_range(o, "bandwidth", 0, 10, 0, fn)
+    scalar li = exuber_level_index(o.level, fn)
+    string m = o.method
+    if exists(opts) && o.verbose
+        bundle uses = _(regimes = "pdc", volatility = "pdc", kernel = "pdc", bandwidth = "pdc")
+        uses = uses + _(breaks = "knp", correct = "knp", gap = "hlw", lags = "recovery")
+        uses = uses + _(draws = "hlw recovery", window = "hlw recovery", min_length = "hlw recovery")
+        uses = uses + _(level = "hlw recovery", trim = "hls hlw pdc knp")
+        exuber_unused_by(opts, uses, m, fn)
+    endif
+    if ok(o.seed)
+        set seed o.seed
+    endif
+    bundle D = exuber_data(Y, fn)
+    bundle b = exuber_result("dates", D)
+    b.method = m
+    b.level = o.level
+    scalar trim = ok(o.trim) ? o.trim : (m == "hlw" ? 0.1 : 0.05)
+    # one row per bubble: series, start, peak, recovery
+    matrix R = {}
+    matrix I = {}
+    bundles S = array(D.N)
+    strings tt = defarray("Least-squares dating with model choice by BIC (Harvey, Leybourne and Sollis 2017)", \
+        "Several bubbles: recursive test, then least squares (Harvey, Leybourne and Whitehouse 2020)", \
+        "Sample splitting (Pang, Du and Chong 2021)", \
+        "Bias-corrected least-squares dating (Kejriwal, Nguyen and Perron 2025)", \
+        "Crisis and recovery by reverse regression (Phillips and Shi 2018)")
+    b.title = tt[exuber_find(defarray("hls", "hlw", "pdc", "knp", "recovery"), m)]
+    if m == "pdc" && o.volatility
+        b.title = "Sample splitting with volatility correction (Kurozumi and Skrobotov 2023)"
+    endif
+    loop j=1..D.N
+        matrix y = D.X[D.a[j]:D.b[j],j]
+        scalar T = rows(y)
+        scalar t0 = D.a[j] - 1
+        S[j] = _(t0 = t0, y = y)
+        scalar ml = o.min_length < 0 ? round(log(T)) : o.min_length
+        if m == "hls"
+            matrix f = exuber_hls(y, trim, {1,1,1,1})
+            R |= j ~ (f[1] > 0 ? t0+f[2]+1 : NA) ~ (f[3] > 0 ? t0+f[3]+1 : NA) ~ (f[4] > 0 ? t0+f[4]+1 : NA)
+            I |= f[1] ~ f[5:8]
+        elif m == "pdc"
+            matrix f = exuber_pdc(y, o.regimes, trim, o.volatility, o.kernel, o.bandwidth)
+            R |= j ~ (t0 .+ f)
+            I |= 0
+        elif m == "knp"
+            matrix f = exuber_knp(y, o.breaks, trim, o.correct)
+            if rows(f) == 0
+                printf "%s: %d break dates are too many for '%s' with trim = %g\n", fn, o.breaks, D.names[j], trim
+                funcerr "too many breaks"
+            else
+                f = f | (T-1)
+                loop i=1..ceil(o.breaks/2)
+                    R |= j ~ (t0+f[2*i-1]+1) ~ (2*i <= o.breaks ? t0+f[2*i]+1 : NA) ~ NA
+                    I |= exuber_knp_root(y, f[2*i-1], f[2*i])
+                endloop
+            endif
+        elif m == "hlw"
+            scalar B = ok(o.draws) ? o.draws : 199
+            exuber_window(o.window, 0, T, D.names[j], fn)
+            bundle r = exuber_path(y, "psy", o.window, 0, "", 0)
+            r.name = D.names[j]
+            bundle c = exuber_cv_series(y, r, "psy", "wild", B, "normal", "fixed", 0, (j-1)*B, D.N*B, o.verbose)
+            matrix E = {}
+            if ok(r.gsadf) && misszero(r.gsadf) >= misszero(c.stat[3,li])
+                E = exuber_episodes(r.bsadf, c.bsadf[,li], r.minw, ml, y)
+            endif
+            matrix f = exuber_hlw(y, E, trim, o.gap)
+            loop i=1..rows(f)
+                R |= j ~ (t0 .+ f[i,2:4])
+                I |= f[i,1]
+            endloop
+            if rows(f) == 0
+                R |= {j, NA, NA, NA}
+                I |= 0
+            endif
+        else
+            scalar B = ok(o.draws) ? o.draws : 999
+            exuber_window(o.window, o.lags, T, D.names[j], fn)
+            bundle r = exuber_recovery(y, o.window, o.lags, B, o.level, ml, o.verbose)
+            if !ok(r.gsadf)
+                exuber_flat(D.names[j], fn)
+            endif
+            R |= j ~ NA ~ (t0+r.crisis) ~ (t0+r.recovery)
+            I |= r.gsadf ~ r.gsadf_cv ~ r.pval ~ r.detected ~ r.censored
+        endif
+    endloop
+    b.S = S
+    b.dates = R
+    b.info = I
+    if o.verbose
+        exuber_progress_end()
+        exuber_print_dates(b)
+    endif
+    return b
+end function
+
+# ---------------------------------------------------------------------
+# 17. exuber_monitor(): watching for a new bubble
+# ---------------------------------------------------------------------
+
+function void exuber_print_monitor (const bundle b)
+    printf "\n%s\n", b.title
+    scalar cw = exuber_colwidth(b.names)
+    printf "%s%14s%14s%12s%14s\n", exuber_pad("series", cw), "training to", "watched to", "boundary", "alarm"
+    loop i=1..b.N
+        bundle s = b.S[i]
+        string a = exuber_date(b.lab, s.t0 + s.train)
+        string e = exuber_date(b.lab, s.t0 + s.T)
+        string al = ok(s.alarm) ? exuber_date(b.lab, s.alarm) : "none"
+        printf "%s%14s%14s%12.3f%14s\n", exuber_pad(b.names[i], cw), a, e, s.bound[rows(s.bound)], al
+    endloop
+    printf "The boundary shown is its value at the last date. Level: %d%%.\n", 100*b.level
+    if (b.method == "qpsy" || (b.method == "qpwy" && abs(b.tau-0.5) > 0.2)) && b.boundary == "asymptotic"
+        print "Note: with this boundary the method gives too many false alarms in small samples."
+        print "boundary = bootstrap removes most of them."
+    endif
+    printf "\n"
+end function
+
+function bundle exuber_monitor (const list Y "series to monitor", bundle opts[null] "options")
+    bundle o = exuber_defaults("monitor")
+    string fn = "exuber_monitor"
+    if exists(opts)
+        o = exuber_options(opts, o, fn)
+    endif
+    strings ms = defarray("bootstrap", "kurozumi", "fluc", "cusum", "cusumv", "lbi", "qpwy", "qpsy")
+    exuber_choice(o, "method", ms, fn)
+    exuber_choice(o, "boundary", defarray("asymptotic", "finite", "bootstrap"), fn)
+    exuber_choice(o, "lag_select", defarray("fixed", "aic", "bic"), fn)
+    exuber_choice(o, "kernel", defarray("", "gaussian", "uniform"), fn)
+    exuber_range(o, "tau", 0.05, 0.95, 0, fn)
+    exuber_range(o, "draws", 19, 1e6, 1, fn)
+    exuber_range(o, "s0", 0, 0.8, 0, fn)
+    exuber_range(o, "cbar", 0, 100, 0, fn)
+    exuber_range(o, "b_alpha", 0, 1000, 0, fn)
+    exuber_range(o, "smooth", 2, 1e4, 1, fn)
+    exuber_range(o, "lags", 0, 24, 1, fn)
+    exuber_range(o, "window", 0, 1e6, 1, fn)
+    scalar li = exuber_level_index(o.level, fn)
+    if o.boundary == "finite" && o.method != "cusum" && o.method != "cusumv"
+        funcerr "exuber_monitor: boundary = finite is for cusum and cusumv"
+    elif o.boundary == "bootstrap" && o.method != "qpwy" && o.method != "qpsy"
+        funcerr "exuber_monitor: boundary = bootstrap is for qpwy and qpsy"
+    elif (o.method == "cusum" || o.method == "cusumv") && o.boundary == "asymptotic" && li != 2 && o.b_alpha == 4.6
+        funcerr "exuber_monitor: the asymptotic cusum boundary is for level 0.95; use boundary = finite or your own b_alpha"
+    endif
+    if exists(opts) && o.verbose
+        bundle uses = _(window = "bootstrap fluc kurozumi qpwy qpsy", lags = "bootstrap fluc kurozumi")
+        uses = uses + _(lag_select = "bootstrap", s0 = "kurozumi", boundary = "cusum cusumv qpwy qpsy")
+        uses = uses + _(smooth = "cusumv", kernel = "cusumv", cbar = "lbi", tau = "qpwy qpsy")
+        uses = uses + _(b_alpha = "cusum cusumv")
+        uses = uses + _(draws = "bootstrap qpwy qpsy", train = "bootstrap kurozumi fluc cusum cusumv lbi")
+        exuber_unused_by(opts, uses, o.method, fn)
+    endif
+    if ok(o.seed)
+        set seed o.seed
+    endif
+    bundle D = exuber_data(Y, fn)
+    strings tt = defarray("Real-time monitoring, bootstrap boundary (Phillips and Shi 2020)", \
+        "Real-time monitoring, closed-form boundary (Kurozumi 2020)", \
+        "Real-time monitoring, fluctuation boundary (Homm and Breitung 2012)", \
+        "Real-time monitoring, CUSUM (Homm and Breitung 2012)", \
+        "Real-time monitoring, CUSUM robust to changing volatility (Astill et al. 2023)", \
+        "Real-time monitoring, locally best invariant CUSUM (Breitung and Diegel 2025)", \
+        "Real-time monitoring, quantile QPWY (Wu, Shi and Wu 2025)", \
+        "Real-time monitoring, quantile QPSY (Wu, Shi and Wu 2025)")
+    bundle b = exuber_result("monitor", D)
+    b.method = o.method
+    b.level = o.level
+    b.title = tt[exuber_find(ms, o.method)]
+    bundles S = array(D.N)
+    b.alarm = zeros(D.N,1)
+    loop j=1..D.N
+        matrix y = D.X[D.a[j]:D.b[j],j]
+        scalar T = rows(y)
+        scalar m = o.train < 1 ? exuber_rint(o.train*T) : o.train
+        scalar need = 3
+        if o.method == "qpwy" || o.method == "qpsy"
+            # these watch the whole sample
+            need = exuber_window(o.window, 0, T, D.names[j], fn, 5)
+            m = need
+        elif o.method != "cusum" && o.method != "cusumv" && o.method != "lbi"
+            need = exuber_window(o.window, o.lags, T, D.names[j], fn) + o.lags + 1
+        endif
+        if m != floor(m)
+            printf "%s: option 'train' must be a share below 1 or a whole number of observations\n", fn
+            funcerr "invalid training sample"
+        elif m < need || m > T - 2
+            printf "%s: the training sample has %d observations; it needs between %d and %d\n", fn, m, need, T-2
+            funcerr "invalid training sample"
+        endif
+        if o.method != "qpwy" && o.method != "qpsy" && maxc(y[1:m]) == minc(y[1:m])
+            printf "%s: '%s' is constant in the training sample\n", fn, D.names[j]
+            funcerr "constant training sample"
+        endif
+        bundle r = exuber_mon_one(y, D.names[j], o, li, o.verbose)
+        r.t0 = D.a[j] - 1
+        r.y = y
+        r.T = T
+        r.name = D.names[j]
+        r.first = r.first + r.t0
+        r.from = r.from + r.t0
+        r.alarm = r.alarm + r.t0
+        b.alarm[j] = r.alarm
+        S[j] = r
+    endloop
+    b.S = S
+    b.boundary = o.boundary
+    b.tau = o.tau
+    if o.verbose
+        exuber_print_monitor(b)
+    endif
+    return b
+end function
+
+# ---------------------------------------------------------------------
+# 18. exuber_pair(): two series
+# ---------------------------------------------------------------------
+
+function void exuber_print_pair (const bundle b)
+    printf "\n%s\n", b.title
+    if b.method == "cobubble"
+        printf "%s on %s, %s\n", b.yname, b.xname, b.lag == 0 ? "same date" : \
+               sprintf("%s %s by %d", b.xname, b.lag > 0 ? "leading" : "lagging", abs(b.lag))
+        printf "  statistic %.3f   %d%% critical value %.3f   p-value %.3f\n", b.stat, 100*b.level, b.crit, b.pval
+        if b.reject
+            print "  Rejected: the two series do not share the same bubble."
+        else
+            print "  Not rejected: consistent with one bubble shared by both series."
+        endif
+        print "  (The null hypothesis is a shared bubble. Both series should have one.)"
+    else
+        printf "%s on the core series %s, %d period%s later\n", b.yname, b.xname, b.delay, b.delay == 1 ? "" : "s"
+        printf "  rolling window %d, bandwidth %.4f\n", b.window, b.h
+        printf "  coefficient between %.3f and %.3f\n", minc(b.coef), maxc(b.coef)
+        print "  (Descriptive: the method has no test or confidence band.)"
+    endif
+    printf "\n"
+end function
+
+function bundle exuber_pair (series y "series to explain", series x "other (core) series",
+                          bundle opts[null] "options")
+    bundle o = exuber_defaults("pair")
+    string fn = "exuber_pair"
+    if exists(opts)
+        o = exuber_options(opts, o, fn)
+    endif
+    exuber_choice(o, "method", defarray("cobubble", "contagion"), fn)
+    exuber_range(o, "draws", 19, 1e6, 1, fn)
+    exuber_range(o, "max_lag", 0, 60, 1, fn)
+    exuber_range(o, "delay", 0, 1e4, 1, fn)
+    exuber_range(o, "lead_lag", -1e4, 1e4, 1, fn)
+    exuber_range(o, "window", 0, 1e6, 1, fn)
+    exuber_range(o, "bandwidth", 0, 10, 0, fn)
+    exuber_level_index(o.level, fn)
+    o.r_grid = exuber_grid(o.r_grid, "r_grid", 0, 1, fn)
+    if nelem(o.r_grid) == 1
+        funcerr "exuber_pair: r_grid needs two or more values"
+    endif
+    if $datatype == 3
+        funcerr "exuber_pair: time-series data are needed"
+    endif
+    if exists(opts) && o.verbose
+        bundle uses = _(lead_lag = "cobubble", max_lag = "cobubble", draws = "cobubble", level = "cobubble")
+        uses = uses + _(window = "contagion", delay = "contagion", bandwidth = "contagion")
+        uses = uses + _(r_grid = "contagion")
+        exuber_unused_by(opts, uses, o.method, fn)
+    endif
+    if ok(o.seed)
+        set seed o.seed
+    endif
+    # copies with names of their own, in case y and x are the same series
+    # or expressions such as log(p)
+    series first_series = y
+    series second_series = x
+    string yname = argname(y)
+    string xname = argname(x)
+    yname = strlen(yname) > 0 ? yname : "first series"
+    xname = strlen(xname) > 0 ? xname : "second series"
+    list L = first_series second_series
+    strings both = defarray(yname, xname)
+    bundle D = exuber_data(L, fn, both)
+    scalar a = maxc(D.a)
+    scalar e = minc(D.b)
+    # observations that the regressions lose
+    scalar lost = 0
+    if o.method == "cobubble"
+        lost = ok(o.lead_lag) ? abs(o.lead_lag) : o.max_lag
+    else
+        scalar w = o.window > 0 ? o.window : xmax(floor(0.33*(e-a+1)), 5)
+        if w < 5
+            printf "%s: option 'window' must be at least 5\n", fn
+            funcerr "window too short"
+        endif
+        lost = w + o.delay
+    endif
+    if e - a + 1 - lost < 15
+        printf "%s: the two series share %d observations; %d of them are lost to lags or windows,\n", fn, xmax(e-a+1,0), lost
+        print "and at least 15 must remain"
+        funcerr "too few common observations"
+    endif
+    matrix my = D.X[a:e,1]
+    matrix mx = D.X[a:e,2]
+    bundle b
+    if o.method == "cobubble"
+        b = exuber_cobubble(my, mx, o, o.verbose)
+        if !ok(b.stat)
+            printf "%s: %s is an exact linear function of %s\n", fn, yname, xname
+            funcerr "exact fit"
+        endif
+        b.title = "Do two series share the same bubble? (Evripidou, Harvey, Leybourne and Sollis 2022)"
+        b.first = b.first + a - 1
+    else
+        if sumc(!ok(exuber_rollbeta(my, w) + exuber_rollbeta(mx, w))) > 0
+            printf "%s: a window of %d observations falls in a flat stretch of one of the series;\n", fn, w
+            print "set a larger 'window'"
+            funcerr "window too short"
+        endif
+        b = exuber_contagion(my, mx, o)
+        if sumc(!ok(b.coef)) > 0
+            printf "%s: no estimate at some dates; use a larger bandwidth or window\n", fn
+            funcerr "bandwidth too small"
+        endif
+        b.title = "Bubble contagion (Greenaway-McGrevy and Phillips 2016)"
+    endif
+    b = b + exuber_result("pair", D)
+    b.method = o.method
+    b.level = o.level
+    b.t0 = a - 1
+    b.y1 = my
+    b.y2 = mx
+    b.yname = yname
+    b.xname = xname
+    if o.verbose
+        exuber_print_pair(b)
+    endif
+    return b
+end function
+
+# ---------------------------------------------------------------------
+# 19. exuber_sim() and exuber_print()
+# ---------------------------------------------------------------------
+
+function matrix exuber_sim (string type "process", int n[10::100] "observations",
+                         bundle opts[null] "parameters")
+    bundle d = exuber_sim_defaults(type)
+    if type == "psy1" || type == "psy2" || type == "ps1" || type == "ps2" || type == "common" || type == "coexplosive" || type == "shocks"
+        string iv = "normal"
+        if exists(opts)
+            if inbundle(opts, "innov")
+                iv = opts.innov
+            endif
+        endif
+        d = d + exuber_innov_defaults(iv)
+    else
+        delete d.innov
+    endif
+    if exists(opts)
+        d = exuber_options(opts, d, sprintf("exuber_sim(\"%s\")", type))
+    endif
+    exuber_sim_check(type, n, d)
+    if ok(d.seed)
+        set seed d.seed
+    endif
+    matrix M = exuber_sim_make(type, n, d)
+    if type == "coexplosive"
+        cnameset(M, "x y")
+    endif
+    return M
+end function
+
+function void exuber_print (const bundle b "result to print")
+    exuber_need(b, "test single dates monitor pair critical", "exuber_print", "one of the exuber functions")
+    if b.kind == "test"
+        exuber_print_main(b)
+    elif b.kind == "single"
+        exuber_print_single(b)
+    elif b.kind == "dates"
+        exuber_print_dates(b)
+    elif b.kind == "monitor"
+        exuber_print_monitor(b)
+    elif b.kind == "pair"
+        exuber_print_pair(b)
+    elif b.kind == "critical"
+        exuber_print_critical(b)
+    endif
+end function

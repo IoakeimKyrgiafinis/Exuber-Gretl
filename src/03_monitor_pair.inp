@@ -1,0 +1,388 @@
+# ---------------------------------------------------------------------
+# 9. Real-time monitoring
+# ---------------------------------------------------------------------
+
+function scalar exuber_nearest (const matrix grid, scalar x)
+    # position of the grid value closest to x (first one when tied)
+    return iminr(abs(grid .- x))
+end function
+
+function scalar exuber_kurozumi_q (scalar li, scalar sbar, scalar s0)
+    # Kurozumi (2020), Table 1. li: 1, 2, 3 for 90, 95, 99%
+    matrix Q0 = {0.6946, 1.0381, 1.6474; 1.0299, 1.3330, 1.8978; 1.1308, 1.4255, 1.9735}
+    matrix Q4 = {1.3969, 1.8081, 2.5927; 1.7088, 2.0737, 2.7677; 1.7988, 2.1480, 2.8276}
+    matrix Q8 = {1.9369, 2.3330, 3.0941; 2.1315, 2.4944, 3.2136; 2.1794, 2.5369, 3.2616}
+    scalar k = exuber_nearest({1, 3, 5}, sbar)
+    if s0 <= 0
+        return Q0[k,li]
+    endif
+    return abs(s0-0.4) <= abs(s0-0.8) ? Q4[k,li] : Q8[k,li]
+end function
+
+function scalar exuber_hb_q (string which, scalar li, scalar ntrain, scalar k)
+    # Homm and Breitung (2012), Tables 7 (fluc) and 8 (cusum)
+    matrix M = {}
+    if which == "fluc"
+        M = {3.05, 3.60, 3.93, 4.15, 4.31, 4.48, 4.57; \
+             4.50, 5.14, 5.55, 5.69, 5.89, 6.05, 6.26; \
+             7.76, 8.59, 9.06, 9.48, 9.62, 9.79, 9.99; \
+             2.80, 3.33, 3.62, 3.80, 3.96, 4.14, 4.27; \
+             4.19, 4.80, 5.11, 5.34, 5.50, 5.72, 5.81; \
+             7.30, 8.11, 8.43, 8.82, 8.86, 9.25, 9.49; \
+             2.49, 3.12, 3.44, 3.65, 3.78, 3.99, 4.12; \
+             3.88, 4.56, 4.86, 5.06, 5.19, 5.38, 5.52; \
+             7.00, 7.84, 8.26, 8.49, 8.66, 9.12, 9.19}
+    else
+        M = {0.92, 1.39, 1.62, 1.80, 1.92, 2.08, 2.19; \
+             1.51, 2.14, 2.47, 2.73, 2.88, 3.20, 3.36; \
+             2.86, 3.92, 4.57, 4.94, 5.30, 5.72, 6.02; \
+             0.87, 1.31, 1.55, 1.70, 1.82, 1.97, 2.06; \
+             1.43, 2.03, 2.34, 2.62, 2.80, 3.03, 3.12; \
+             2.85, 3.87, 4.25, 4.77, 5.03, 5.47, 5.94; \
+             0.81, 1.18, 1.43, 1.61, 1.75, 1.91, 2.02; \
+             1.27, 1.96, 2.35, 2.53, 2.72, 3.00, 3.13; \
+             2.61, 3.91, 4.49, 4.97, 5.16, 5.52, 5.74}
+    endif
+    scalar i = exuber_nearest({100, 50, 20}, ntrain)
+    scalar j = exuber_nearest({2, 3, 4, 5, 6, 8, 10}, k)
+    return M[(i-1)*3+li, j]
+end function
+
+function matrix exuber_mon_gsadf (const matrix y0, int m, scalar s0)
+    # Kurozumi's GSADF detector: ADF t-ratios with a constant whose first
+    # observation lies in the first s0 share of the training sample
+    matrix y = y0 .- meanc(y0[1:m])
+    scalar T = rows(y)
+    matrix x = y[1:T-1]
+    matrix d = y[2:T] - x
+    matrix C = zeros(1,5) | cum(x ~ x.^2 ~ d ~ d.^2 ~ x.*d)
+    scalar K = xmax(floor(m*s0), 1)
+    matrix ret = zeros(T-m,1)
+    loop t=m+1..T
+        # window of pairs a+1 .. t-1, a = 0..K-1
+        matrix S = C[t,] .- C[1:K,]
+        matrix L = (t-1) .- seq(0,K-1)'
+        matrix sxx = S[,2] - S[,1].^2 ./ L
+        matrix sxy = S[,5] - S[,1].*S[,3] ./ L
+        matrix syy = S[,4] - S[,3].^2 ./ L
+        ret[t-m] = maxc(sxy ./ sqrt((syy.*sxx - sxy.^2) ./ (L.-2)), 1)
+    endloop
+    return ret
+end function
+
+function matrix exuber_onesided_vol (const matrix d, int h, string kernel)
+    # one-sided kernel variance of Astill et al. (2023); 1 for the first h
+    matrix u = seq(0,h)' ./ h
+    matrix w = kernel == "uniform" ? (u .<= 1) ./ 2 : exp(-0.5*u.^2)
+    w = w ./ sumc(w)
+    scalar n = rows(d)
+    matrix d2 = d.^2
+    matrix v = ones(n,1)
+    loop j=h+1..n
+        v[j] = mreverse(d2[j-h:j])'w
+    endloop
+    return v
+end function
+
+function matrix exuber_qmon_sim (int T, int minw, int draws, scalar delta, bool gen, bool show)
+    # null distribution of the largest quantile monitor along the path
+    scalar n = T - 1
+    matrix out = zeros(draws,1)
+    loop b=1..draws
+        matrix e = mnormal(n,1)
+        matrix v = mnormal(n,1)
+        matrix cx = cum(e)
+        matrix x = n > 1 ? 0 | cx[1:n-1] : {0}
+        matrix C = zeros(1,6) | cum(x ~ x.^2 ~ e ~ (x.*e) ~ v ~ (x.*v))
+        scalar mx = -$huge
+        loop h=minw..n
+            scalar nl = gen ? h - minw + 1 : 1
+            matrix S = C[h+1,] .- C[1:nl,]
+            matrix L = h - seq(0,nl-1)'
+            matrix r = sqrt(S[,2] - S[,1].^2 ./ L)
+            matrix q = (S[,4] - S[,1].*S[,3]./L) ./ r
+            matrix z = (S[,6] - S[,1].*S[,5]./L) ./ r
+            mx = xmax(mx, maxc(delta.*q + sqrt(1-delta^2).*z))
+        endloop
+        out[b] = mx
+        if show
+            exuber_progress(b, draws)
+        endif
+    endloop
+    return out
+end function
+
+function matrix exuber_qmon_path (const matrix y, scalar tau, int minw, bool gen, bool show)
+    # recursive quantile t-ratios: windows end at minw+1 .. T
+    scalar T = rows(y)
+    matrix ret = zeros(T-minw,1)
+    loop r=minw+1..T
+        scalar mx = exuber_qstat(y[1:r], tau)
+        if gen
+            loop s=2..r-minw
+                mx = maxc({mx; exuber_qstat(y[s:r], tau)}, 1)
+            endloop
+        endif
+        ret[r-minw] = mx
+        if show
+            exuber_progress(r-minw, T-minw)
+        endif
+    endloop
+    return ret
+end function
+
+function bundle exuber_mon_one (const matrix y, string name, const bundle o, scalar li, bool show)
+    # One series. stat and bound start at observation `first`; the alarm is
+    # the first monitoring date above the boundary.
+    bundle r
+    scalar T = rows(y)
+    string how = o.method
+    scalar m = o.train < 1 ? exuber_rint(o.train*T) : o.train
+    scalar minw = o.window > 0 ? o.window : exuber_minwin(T)
+    r.train = m
+    r.minw = minw
+    matrix stat = {}
+    matrix bound = {}
+    scalar first = m + 1
+    r.bvalue = NA
+    if how == "bootstrap" || how == "fluc" || (how == "kurozumi" && o.s0 <= 0)
+        matrix ba = {}
+        matrix bs = exuber_path_adf_exact(y, minw, o.lags, &ba)
+        first = minw + o.lags + 1
+        if how == "bootstrap"
+            stat = bs
+            matrix ytr = y[1:m]
+            bundle f = exuber_nullfit(ytr, o.lags, o.lag_select)
+            if f.explosive && show
+                exuber_warn_null(name)
+            endif
+            matrix g = zeros(o.draws,1)
+            scalar hard = exuber_hard(ytr, minw, 0)
+            loop b=1..o.draws
+                matrix xa = {}
+                matrix xs = exuber_path_any(exuber_nullsim(f, m), minw, 0, &xa, hard)
+                g[b] = maxc(xs, 1)
+                if show
+                    exuber_progress(b, o.draws)
+                endif
+            endloop
+            r.bvalue = exuber_quant_rows(g', {o.level})
+        elif how == "fluc"
+            stat = ba
+            r.bvalue = exuber_hb_q("fluc", li, m, T/m)
+        else
+            stat = ba
+            r.bvalue = exuber_kurozumi_q(li, (T-m)/m, 0)
+        endif
+        bound = r.bvalue * ones(rows(stat),1)
+    elif how == "kurozumi"
+        stat = exuber_mon_gsadf(y, m, o.s0)
+        matrix abc = abs(o.s0-0.4) <= abs(o.s0-0.8) ? {0.76, 0.02, 0.34} : {0.73, 0.03, 0.90}
+        r.bvalue = exuber_kurozumi_q(li, (T-m)/m, o.s0)
+        bound = r.bvalue * (abc[1] + abc[2]*log(abc[3] + seq(1,T-m)' ./ m))
+    elif how == "cusum" || how == "cusumv"
+        r.bvalue = o.boundary == "finite" ? exuber_hb_q("cusum", li, m, T/m) : o.b_alpha
+        matrix d = y[2:T] - y[1:T-1]
+        matrix tt = seq(m+1,T)'
+        if how == "cusum"
+            matrix c2 = cum(d.^2)
+            stat = (y[tt] .- y[m]) ./ sqrt(c2[tt-1] ./ (tt .- 1))
+        else
+            matrix c = 0 | cum(d ./ sqrt(exuber_onesided_vol(d, o.smooth, o.kernel == "" ? "gaussian" : o.kernel)))
+            stat = c[tt] .- c[m]
+        endif
+        bound = sqrt(r.bvalue .+ log(tt ./ m)) .* sqrt(tt)
+    elif how == "lbi"
+        matrix d = y[2:T] - y[1:T-1]
+        scalar k = T - m
+        matrix w = ones(k,1) ./ sqrt(k)
+        if o.cbar > 0
+            scalar cb = o.cbar
+            w = sqrt(2*cb/k) / sqrt(exp(2*cb)-1) .* exp(cb .* seq(1,k)' ./ k)
+        endif
+        stat = cum(w .* d[m:T-1]) ./ sqrt(meanc(d[1:m-1].^2))
+        matrix tab = {1.64, 1.95, 2.57}
+        r.bvalue = tab[li]
+        bound = r.bvalue * ones(k,1)
+    else
+        scalar gen = how == "qpsy"
+        first = minw + 1
+        r.train = minw      # no training sample: the whole path is watched
+        r.delta = exuber_qdelta(y, o.tau)
+        if !ok(r.delta)
+            exuber_flat(name, "exuber_monitor")
+        endif
+        stat = exuber_qmon_path(y, o.tau, minw, gen, show && gen)
+        matrix g = {}
+        if o.boundary == "bootstrap"
+            matrix u = y[2:T] - y[1:T-1]
+            u = u .- meanc(u)
+            g = zeros(o.draws,1)
+            loop b=1..o.draws
+                matrix pick = mrandgen(i, 1, T-1, T-1, 1)
+                g[b] = maxc(exuber_qmon_path(0 | cum(u[pick]), o.tau, minw, gen, 0), 1)
+                if show
+                    exuber_progress(b, o.draws)
+                endif
+            endloop
+        else
+            g = exuber_qmon_sim(T, minw, o.draws, r.delta, gen, show)
+        endif
+        r.bvalue = exuber_quant_rows(g', {o.level})
+        bound = r.bvalue * ones(rows(stat),1)
+    endif
+    if show
+        exuber_progress_end()
+    endif
+    if sumc(!ok(bound)) > 0 || sumc(ok(stat)) == 0
+        exuber_flat(name, "exuber_monitor")
+    endif
+    r.first = first
+    r.stat = stat
+    r.bound = bound
+    # the quantile monitors watch the whole path; the others start after
+    # the training sample
+    scalar from = (how == "qpwy" || how == "qpsy") ? first : xmax(m+1, first)
+    r.from = from
+    r.alarm = NA
+    loop t=from..T
+        scalar v = stat[t-first+1]
+        if ok(v)
+            if v > bound[t-first+1]
+                r.alarm = t
+                break
+            endif
+        endif
+    endloop
+    return r
+end function
+
+# ---------------------------------------------------------------------
+# 10. Two series
+# ---------------------------------------------------------------------
+
+function bundle exuber_cobubble (const matrix y, const matrix x, const bundle o, bool show)
+    # Evripidou, Harvey, Leybourne and Sollis (2022). Null: y and x(t-lag)
+    # share the same explosive episode.
+    bundle r
+    scalar T = rows(y)
+    scalar lag = o.lead_lag
+    matrix u = {}
+    if !ok(lag)
+        scalar mxl = o.max_lag
+        scalar nv = 2*mxl + 1
+        matrix v = zeros(nv,1)
+        loop i=1..nv
+            scalar j = i - mxl - 1
+            scalar lo = xmax(j,0)
+            scalar hi = T + xmin(j,0)
+            matrix k = exuber_kpss(y[lo+1:hi], ones(hi-lo,1) ~ x[lo+1-j:hi-j], &u)
+            v[i] = k[2]
+        endloop
+        lag = iminc(v) - mxl - 1
+    endif
+    scalar lo = xmax(lag,0)
+    scalar hi = T + xmin(lag,0)
+    matrix X = ones(hi-lo,1) ~ x[lo+1-lag:hi-lag]
+    matrix e = {}
+    matrix k = exuber_kpss(y[lo+1:hi], X, &e)
+    if k[2] < 1e-13*meanc((y .- meanc(y)).^2)
+        r.stat = NA         # an exact fit
+        return r
+    endif
+    matrix g = zeros(o.draws,1)
+    loop b=1..o.draws
+        g[b] = exuber_kpss(mnormal(rows(e),1) .* e, X, &u)[1]
+        if show
+            exuber_progress(b, o.draws)
+        endif
+    endloop
+    if show
+        exuber_progress_end()
+    endif
+    matrix coef = exuber_ols(y[lo+1:hi], X, &u)
+    r.stat = k[1]
+    r.lag = lag
+    r.crit = exuber_quant(g, {o.level})
+    r.pval = meanc(g .> k[1])
+    r.reject = r.stat > r.crit
+    r.coef = coef
+    r.resid = e
+    r.first = lo + 1
+    return r
+end function
+
+function matrix exuber_rollbeta (const matrix y, int S)
+    # AR(1) slope with a constant in rolling windows of S observations;
+    # element 1 belongs to the window that ends at observation S+1
+    scalar n = rows(y) - 1
+    matrix ret = zeros(n-S+1,1)
+    loop e=S..n
+        matrix x = y[e-S+2:e]
+        matrix z = y[e-S+3:e+1]
+        x = x .- meanc(x)
+        scalar sxx = sumc(x.^2)
+        ret[e-S+1] = sxx > 0 ? sumc(x.*z) / sxx : NA
+    endloop
+    return ret
+end function
+
+function scalar exuber_contagion_sse (scalar h, const matrix bj, const matrix bc, const matrix s, int T)
+    scalar m = rows(s)
+    matrix K = exp(-0.5 * ((s./T .- (s./m)') ./ h).^2)
+    K = K .* (1 - I(m))
+    matrix pred = (K'(bj.*bc)) ./ (K'(bc.^2)) .* bc
+    return sumc((bj - pred).^2)
+end function
+
+function bundle exuber_contagion (const matrix y, const matrix core, const bundle o)
+    # Greenaway-McGrevy and Phillips (2016): kernel regression of the local
+    # persistence of y on that of the core series, `delay` periods earlier
+    bundle r
+    scalar T = rows(y)
+    scalar S = o.window > 0 ? o.window : xmax(floor(0.33*T), 5)
+    matrix bj = exuber_rollbeta(y, S)
+    matrix bc = exuber_rollbeta(core, S)
+    r.beta = bj
+    r.beta_core = bc
+    scalar m = rows(bj)
+    scalar d = o.delay
+    matrix s = seq(S+1+d, T)'
+    matrix a = (bj .- meanc(bj))[1+d:m]
+    matrix c = (bc .- meanc(bc))[1:m-d]
+    scalar h = o.bandwidth
+    if h <= 0
+        # golden-section search on the leave-one-out sum of squares
+        scalar g = (sqrt(5)-1)/2
+        scalar lo = m^(-0.5)
+        scalar hi = m^(-0.1)
+        scalar x1 = hi - g*(hi-lo)
+        scalar x2 = lo + g*(hi-lo)
+        scalar f1 = exuber_contagion_sse(x1, a, c, s, T)
+        scalar f2 = exuber_contagion_sse(x2, a, c, s, T)
+        loop while abs(hi-lo) >= 1e-5
+            if f1 < f2
+                hi = x2
+                x2 = x1
+                f2 = f1
+                x1 = hi - g*(hi-lo)
+                f1 = exuber_contagion_sse(x1, a, c, s, T)
+            else
+                lo = x1
+                x1 = x2
+                f1 = f2
+                x2 = lo + g*(hi-lo)
+                f2 = exuber_contagion_sse(x2, a, c, s, T)
+            endif
+        endloop
+        h = (lo+hi)/2
+    endif
+    matrix grid = nelem(o.r_grid) > 0 ? vec(o.r_grid) : seq(0,99)' ./ 99
+    matrix K = exp(-0.5 * ((s./T .- grid') ./ h).^2)
+    r.coef = (K'(a.*c)) ./ (K'(c.^2))
+    r.grid = grid
+    r.h = h
+    r.window = S
+    r.delay = d
+    return r
+end function

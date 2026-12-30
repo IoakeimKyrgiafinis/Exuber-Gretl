@@ -1,0 +1,43 @@
+# The example of the R package exuber: four European stock indices, weekly
+# averages of daily closing prices, mid-1991 to August 1998 (372 weeks).
+# The data are EuStockMarkets from R's datasets package.
+# eu_stocks.R and eu_stocks.py run the same model in R and Python.
+set verbose off
+include exuber.gfn
+open eustocks.gdt --frompkg=exuber --quiet
+
+list Y = DAX SMI CAC FTSE
+
+# With the ready-made critical values the bubble periods are the ones that
+# exuber reports with its own table
+bundle b = exuber(Y, _(lags = 1, crit = "table", min_length = -1))
+
+# statistics from exuber in R: ADF, SADF, GSADF
+matrix R = {1.4534198971, 4.951284909, 5.183132402; \
+            1.7702393226, 4.283717442, 4.493171728; \
+            0.9870365880, 2.908845008, 2.966434935; \
+            0.1944793667, 2.556253403, 2.668919247}
+matrix G = {}
+loop i=1..4
+    G |= b.S[i].stat
+endloop
+printf "Largest difference from exuber: %.1e\n", maxc(maxr(abs(G - R)))
+
+exuber_plot(b, "display")
+exuber_plot(b, "display", _(what = "timeline"))
+
+# simulated critical values, which also give p-values
+set stopwatch
+bundle c = exuber(Y, _(lags = 1, draws = 999, min_length = -1, seed = 1, verbose = 0))
+printf "\nRun time with 999 simulated samples: %.1f seconds\n", $stopwatch
+matrix P = {}
+loop i=1..4
+    P |= c.S[i].pval
+endloop
+cnameset(P, "ADF SADF GSADF")
+rnameset(P, "DAX SMI CAC FTSE")
+print P
+
+# all four indices together: the panel test
+bundle p = exuber(Y, _(lags = 1, draws = 499, panel = 1, min_length = -1, seed = 1, verbose = 0))
+exuber_plot(p, "display", _(what = "panel"))
